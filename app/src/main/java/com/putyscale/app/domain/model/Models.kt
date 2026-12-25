@@ -43,11 +43,21 @@ enum class TwixtorMode(val label: String) {
     SLOW_MO("Slow-Mo")
 }
 
-enum class FpsBoostMultiplier(val label: String, val factor: Int, val isTarget60: Boolean = false) {
+enum class FpsBoostMultiplier(
+    val label: String,
+    val factor: Int,
+    val targetFps: Int? = null
+) {
     X2("2x", 2),
     X3("3x", 3),
     X4("4x", 4),
-    FPS_60("60fps", 2, isTarget60 = true)
+    FPS_60("60fps", 2, targetFps = 60),
+    FPS_120("120fps", 4, targetFps = 120),
+    X8("8x", 8),
+    X12("12x", 12),
+    X16("16x", 16);
+
+    val isTarget60: Boolean get() = targetFps == 60
 }
 
 enum class SlowMoSpeed(val label: String, val speedMultiplier: Float) {
@@ -230,16 +240,22 @@ enum class ParallelFramesOption(val count: Int, val label: String) {
     X1(1, "1×"),
     X2(2, "2×"),
     X4(4, "4×"),
+    X8(8, "8×"),
+    X12(12, "12×"),
+    X16(16, "16×"),
     MAX(-1, "Max");
 
     fun resolve(availableCores: Int = Runtime.getRuntime().availableProcessors()): Int {
         val cores = availableCores.coerceAtLeast(1)
         return when (this) {
-            AUTO -> (cores / 2).coerceIn(2, 6)
+            AUTO -> (cores / 2).coerceIn(2, 8)
             X1 -> 1
             X2 -> 2
             X4 -> 4
-            MAX -> cores.coerceIn(2, 8)
+            X8 -> 8
+            X12 -> 12
+            X16 -> 16
+            MAX -> cores.coerceIn(2, 16)
         }
     }
 }

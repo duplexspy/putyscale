@@ -154,7 +154,38 @@ class PutyScaleUnitTests {
         assertEquals(1, com.putyscale.app.domain.model.ParallelFramesOption.X1.resolve(8))
         assertEquals(2, com.putyscale.app.domain.model.ParallelFramesOption.X2.resolve(8))
         assertEquals(4, com.putyscale.app.domain.model.ParallelFramesOption.X4.resolve(8))
-        assertEquals(4, com.putyscale.app.domain.model.ParallelFramesOption.AUTO.resolve(8))
-        assertEquals(8, com.putyscale.app.domain.model.ParallelFramesOption.MAX.resolve(8))
+        assertEquals(8, com.putyscale.app.domain.model.ParallelFramesOption.X8.resolve(8))
+        assertEquals(12, com.putyscale.app.domain.model.ParallelFramesOption.X12.resolve(8))
+        assertEquals(16, com.putyscale.app.domain.model.ParallelFramesOption.X16.resolve(8))
+        assertEquals(12, com.putyscale.app.domain.model.ParallelFramesOption.MAX.resolve(12))
+    }
+
+    @Test
+    fun highFpsBoostMultipliersWork() {
+        val clip = MediaClipInfo(
+            uriString = "content://test/v.mp4",
+            displayName = "v.mp4",
+            kind = MediaKind.VIDEO,
+            width = 720,
+            height = 1280,
+            fps = 30f,
+            durationMs = 2000L,
+            sizeBytes = 500_000L,
+            mimeType = "video/mp4"
+        )
+        val est120 = SpeedRampMath.estimateOutput(
+            clip, ProcessingMode.TWIXTOR, UpscaleConfig(),
+            TwixtorConfig(mode = TwixtorMode.FPS_BOOST, fpsBoostMultiplier = FpsBoostMultiplier.FPS_120)
+        )
+        assertEquals(120f, est120.fps, 0.1f)
+
+        val est12x = SpeedRampMath.estimateOutput(
+            clip, ProcessingMode.TWIXTOR, UpscaleConfig(),
+            TwixtorConfig(mode = TwixtorMode.FPS_BOOST, fpsBoostMultiplier = FpsBoostMultiplier.X12)
+        )
+        assertEquals(360f, est12x.fps, 0.1f)
+
+        assertEquals(11, SpeedRampMath.computeInterpolationTimesteps(12).size)
+        assertEquals(15, SpeedRampMath.computeInterpolationTimesteps(16).size)
     }
 }

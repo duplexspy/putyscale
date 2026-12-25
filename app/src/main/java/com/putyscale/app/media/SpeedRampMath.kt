@@ -80,10 +80,11 @@ object SpeedRampMath {
     fun resolveFpsBoostFactor(inputFps: Float, twixtorConfig: TwixtorConfig): Int {
         val safeInput = if (inputFps > 1f) inputFps else 30f
         val mult = twixtorConfig.fpsBoostMultiplier
-        return if (mult.isTarget60) {
-            if (safeInput >= 59.5f) 1 else ceil(60f / safeInput).toInt().coerceIn(2, 4)
+        val target = mult.targetFps
+        return if (target != null) {
+            if (safeInput >= target - 0.5f) 1 else ceil(target.toFloat() / safeInput).toInt().coerceIn(2, 16)
         } else {
-            mult.factor.coerceIn(2, 4)
+            mult.factor.coerceIn(2, 16)
         }
     }
 
@@ -135,8 +136,9 @@ object SpeedRampMath {
         return when (twixtorConfig.mode) {
             TwixtorMode.FPS_BOOST -> {
                 val factor = resolveFpsBoostFactor(safeInputFps, twixtorConfig)
-                val outFps = if (twixtorConfig.fpsBoostMultiplier.isTarget60 && safeInputFps < 60f) {
-                    60f
+                val target = twixtorConfig.fpsBoostMultiplier.targetFps
+                val outFps = if (target != null && safeInputFps < target) {
+                    target.toFloat()
                 } else {
                     safeInputFps * factor
                 }

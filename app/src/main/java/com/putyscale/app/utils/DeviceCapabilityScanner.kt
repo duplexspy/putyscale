@@ -52,7 +52,7 @@ object DeviceCapabilityScanner {
             max(2, ((availRamMb - 600L).coerceAtLeast(192L) / 96L).toInt())
         }
 
-        val maxParallel = min(cores, memBudgetFrames).coerceIn(1, 8)
+        val maxParallel = min(cores, memBudgetFrames).coerceIn(1, 16)
         val soc = when {
             !Build.SOC_MODEL.isNullOrBlank() && Build.SOC_MODEL != Build.UNKNOWN -> Build.SOC_MODEL
             !Build.HARDWARE.isNullOrBlank() && Build.HARDWARE != "unknown" -> Build.HARDWARE

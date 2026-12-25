@@ -472,7 +472,7 @@ class VideoProcessor(
             val nativeByteCount = nativeW * nativeH * 4
             val scaledW = nativeW * upscaleScale
             val scaledH = nativeH * upscaleScale
-            val poolCapacity = (batchCapacity * 2 + 6).coerceAtLeast(8)
+            val poolCapacity = (batchCapacity + 6).coerceAtLeast(8)
             val inputPool = Array(poolCapacity) {
                 ByteBuffer.allocateDirect(nativeByteCount).order(ByteOrder.nativeOrder())
             }
@@ -1124,6 +1124,7 @@ class VideoProcessor(
             if (orientationHint != 0) {
                 muxer.setOrientationHint(orientationHint)
             }
+            val hintFps = fps.coerceIn(1f, 120f)
             val format = MediaFormat.createVideoFormat(
                 encoderSpec.mimeType,
                 encoderSpec.width,
@@ -1131,14 +1132,24 @@ class VideoProcessor(
             ).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, encoderSpec.colorFormat)
                 setInteger(MediaFormat.KEY_BIT_RATE, encoderSpec.bitrate)
-                setFloat(MediaFormat.KEY_FRAME_RATE, fps.coerceAtLeast(1f))
+                setFloat(MediaFormat.KEY_FRAME_RATE, hintFps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL_SEC)
                 setInteger(
                     MediaFormat.KEY_BITRATE_MODE,
                     MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
                 )
             }
-            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            try {
+                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            } catch (e: Exception) {
+                if (hintFps > 60f) {
+                    Log.w(TAG, "Encoder rejected ${hintFps}fps hint; retrying with 60fps hint", e)
+                    format.setFloat(MediaFormat.KEY_FRAME_RATE, 60f)
+                    codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                } else {
+                    throw e
+                }
+            }
             codec.start()
         }
 

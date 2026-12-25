@@ -100,81 +100,91 @@ fun <T> SegmentedPillSelector(
     useSoftThumb: Boolean = false,
     badgeProvider: ((T) -> String?)? = null
 ) {
-    Row(
+    val rows = if (options.size > 5) options.chunked(4) else listOf(options)
+    val containerShape = if (rows.size > 1) RoundedCornerShape(20.dp) else RoundedCornerShape(50)
+
+    Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(50))
+            .clip(containerShape)
             .background(SurfaceDarkPill)
-            .border(1.dp, SurfacePlumBorder.copy(alpha = 0.45f), RoundedCornerShape(50))
+            .border(1.dp, SurfacePlumBorder.copy(alpha = 0.45f), containerShape)
             .padding(4.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-        verticalAlignment = Alignment.CenterVertically
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        options.forEach { option ->
-            val selected = option == selectedOption
-            val bgColor by animateColorAsState(
-                targetValue = when {
-                    selected && useSoftThumb -> AccentLavenderSoft
-                    selected -> AccentLavender
-                    else -> Color.Transparent
-                },
-                animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                label = "pill_bg"
-            )
-            val contentColor by animateColorAsState(
-                targetValue = when {
-                    selected && useSoftThumb -> TextPrimary
-                    selected -> OnDarkPill
-                    else -> TextSecondary
-                },
-                animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                label = "pill_fg"
-            )
-            val borderCol = if (selected && useSoftThumb) AccentLavender else Color.Transparent
-
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .height(36.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(bgColor)
-                    .border(1.dp, borderCol, RoundedCornerShape(50))
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) { onSelect(option) },
-                contentAlignment = Alignment.Center
+        rows.forEach { rowOptions ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                val badge = badgeProvider?.invoke(option)
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier.padding(horizontal = 6.dp)
-                ) {
-                    Text(
-                        text = labelProvider(option),
-                        style = MaterialTheme.typography.labelMedium.copy(
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
-                            color = contentColor
-                        ),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                rowOptions.forEach { option ->
+                    val selected = option == selectedOption
+                    val bgColor by animateColorAsState(
+                        targetValue = when {
+                            selected && useSoftThumb -> AccentLavenderSoft
+                            selected -> AccentLavender
+                            else -> Color.Transparent
+                        },
+                        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                        label = "pill_bg"
                     )
-                    if (!badge.isNullOrBlank()) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .background(
-                                    if (selected) OnDarkPill.copy(alpha = 0.2f) else SurfacePlumElevated
-                                )
-                                .padding(horizontal = 5.dp, vertical = 1.dp)
+                    val contentColor by animateColorAsState(
+                        targetValue = when {
+                            selected && useSoftThumb -> TextPrimary
+                            selected -> OnDarkPill
+                            else -> TextSecondary
+                        },
+                        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                        label = "pill_fg"
+                    )
+                    val borderCol = if (selected && useSoftThumb) AccentLavender else Color.Transparent
+
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(36.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(bgColor)
+                            .border(1.dp, borderCol, RoundedCornerShape(50))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) { onSelect(option) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        val badge = badgeProvider?.invoke(option)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.padding(horizontal = 6.dp)
                         ) {
                             Text(
-                                text = badge,
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (selected && !useSoftThumb) OnDarkPill else AccentPink
+                                text = labelProvider(option),
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                                    color = contentColor
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
+                            if (!badge.isNullOrBlank()) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .background(
+                                            if (selected) OnDarkPill.copy(alpha = 0.2f) else SurfacePlumElevated
+                                        )
+                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                ) {
+                                    Text(
+                                        text = badge,
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (selected && !useSoftThumb) OnDarkPill else AccentPink
+                                    )
+                                }
+                            }
                         }
                     }
                 }
