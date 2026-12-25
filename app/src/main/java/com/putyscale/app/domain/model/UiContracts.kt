@@ -65,6 +65,9 @@ data class PutyScaleUiState(
     val showModelManagerSheet: Boolean = false,
     val showSpeedRampSheet: Boolean = false,
     val showComparePlayer: Boolean = false,
+    val showUpdateDialog: Boolean = false,
+    val updateState: com.putyscale.app.data.update.AppUpdateState = com.putyscale.app.data.update.AppUpdateState.Idle,
+    val deviceSummary: String = "",
     val toastMessage: String? = null
 )
 
@@ -104,5 +107,8 @@ interface PutyScaleActions {
     fun setShowHowItWorksSheet(visible: Boolean)
     fun setShowModelManagerSheet(visible: Boolean)
     fun setShowSpeedRampSheet(visible: Boolean)
+    fun checkForAppUpdate(manual: Boolean = true)
+    fun downloadAndInstallUpdate()
+    fun dismissUpdateDialog()
     fun dismissToast()
 }

@@ -51,6 +51,7 @@ endif()
 
 add_library(putyscale_engine SHARED
     native_engine.cpp
+    color_convert.cpp
     frame_analyzer.cpp
     upscaler_ncnn.cpp
     rife_ncnn.cpp

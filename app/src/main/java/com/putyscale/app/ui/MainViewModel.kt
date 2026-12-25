@@ -58,12 +58,15 @@ class MainViewModel(
     }
 
     init {
+        val profile = com.putyscale.app.utils.DeviceCapabilityScanner.scan(application)
         _uiState.update { state ->
             state.copy(
                 studio = state.studio.copy(gpuInfo = gpuInfo),
-                settings = state.settings.copy(gpuInfo = gpuInfo)
+                settings = state.settings.copy(gpuInfo = gpuInfo),
+                deviceSummary = profile.summaryLine
             )
         }
+        checkForAppUpdate(manual = false)
 
         // Observe model registry & download statuses
         viewModelScope.launch {
@@ -523,6 +526,93 @@ class MainViewModel(
 
     override fun setShowSpeedRampSheet(visible: Boolean) {
         _uiState.update { it.copy(showSpeedRampSheet = visible) }
+    }
+
+    override fun checkForAppUpdate(manual: Boolean) {
+        viewModelScope.launch {
+            if (manual) {
+                _uiState.update {
+                    it.copy(
+                        updateState = com.putyscale.app.data.update.AppUpdateState.Checking,
+                        toastMessage = "Checking GitHub Releases…"
+                    )
+                }
+            }
+            val result = com.putyscale.app.data.update.AppUpdateChecker.checkForUpdate()
+            result.onSuccess { info ->
+                if (info != null) {
+                    _uiState.update {
+                        it.copy(
+                            updateState = com.putyscale.app.data.update.AppUpdateState.Available(info),
+                            showUpdateDialog = true
+                        )
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            updateState = com.putyscale.app.data.update.AppUpdateState.UpToDate,
+                            toastMessage = if (manual) "You're on the latest version!" else it.toastMessage
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        updateState = com.putyscale.app.data.update.AppUpdateState.Error(err.message ?: "Update check failed"),
+                        toastMessage = if (manual) "Update check failed: ${err.message}" else it.toastMessage
+                    )
+                }
+            }
+        }
+    }
+
+    override fun downloadAndInstallUpdate() {
+        val current = _uiState.value.updateState
+        if (current is com.putyscale.app.data.update.AppUpdateState.ReadyToInstall) {
+            val launched = com.putyscale.app.data.update.AppUpdateChecker.launchInstaller(getApplication(), current.apkFile)
+            if (!launched) {
+                _uiState.update { it.copy(toastMessage = "Allow 'Install unknown apps', then tap Install again") }
+            }
+            return
+        }
+        val info = (current as? com.putyscale.app.data.update.AppUpdateState.Available)?.info ?: return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(updateState = com.putyscale.app.data.update.AppUpdateState.Downloading(info, 0f))
+            }
+            val result = com.putyscale.app.data.update.AppUpdateChecker.downloadApk(
+                context = getApplication(),
+                info = info,
+                onProgress = { pct ->
+                    _uiState.update {
+                        it.copy(updateState = com.putyscale.app.data.update.AppUpdateState.Downloading(info, pct))
+                    }
+                }
+            )
+            result.onSuccess { file ->
+                _uiState.update {
+                    it.copy(
+                        updateState = com.putyscale.app.data.update.AppUpdateState.ReadyToInstall(info, file),
+                        showUpdateDialog = true
+                    )
+                }
+                val launched = com.putyscale.app.data.update.AppUpdateChecker.launchInstaller(getApplication(), file)
+                if (!launched) {
+                    _uiState.update { it.copy(toastMessage = "Allow 'Install unknown apps', then tap Install") }
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        updateState = com.putyscale.app.data.update.AppUpdateState.Error(err.message ?: "Download failed"),
+                        toastMessage = "Update download failed: ${err.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    override fun dismissUpdateDialog() {
+        _uiState.update { it.copy(showUpdateDialog = false) }
     }
 
     override fun dismissToast() {

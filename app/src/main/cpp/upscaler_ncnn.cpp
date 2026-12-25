@@ -491,9 +491,11 @@ bool UpscalerEngine::loadModel(
     const int cpuCores = static_cast<int>(std::thread::hardware_concurrency());
     net_.opt.num_threads = clampInt(cpuCores > 0 ? cpuCores : 4, 1, 16);
     net_.opt.use_vulkan_compute = hasVkGpu;
-    net_.opt.use_fp16_packed = useFp16_;
-    net_.opt.use_fp16_storage = useFp16_;
-    net_.opt.use_fp16_arithmetic = useFp16_ && hasVkGpu;
+    // Avoid slow software FP16 emulation on ARM64 CPUs without ARMv8.2 FP16; use native FP32 NEON.
+    const bool enableFp16 = useFp16_ && hasVkGpu;
+    net_.opt.use_fp16_packed = enableFp16;
+    net_.opt.use_fp16_storage = enableFp16;
+    net_.opt.use_fp16_arithmetic = enableFp16;
     net_.opt.use_packing_layout = true;
     net_.opt.use_winograd_convolution = true;
     net_.opt.use_sgemm_convolution = true;

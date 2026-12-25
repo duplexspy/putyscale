@@ -140,4 +140,21 @@ class PutyScaleUnitTests {
             assertTrue("Expected .bin path for ${model.id}", model.binFilename.endsWith(".bin"))
         }
     }
+
+    @Test
+    fun updateVersionComparisonWorks() {
+        assertTrue(com.putyscale.app.data.update.AppUpdateChecker.isNewerVersion("1.3.0", "1.2.0"))
+        assertTrue(com.putyscale.app.data.update.AppUpdateChecker.isNewerVersion("2.0.0", "1.9.9"))
+        assertTrue(!com.putyscale.app.data.update.AppUpdateChecker.isNewerVersion("1.3.0", "1.3.0"))
+        assertTrue(!com.putyscale.app.data.update.AppUpdateChecker.isNewerVersion("1.2.9", "1.3.0"))
+    }
+
+    @Test
+    fun parallelFramesResolutionRespectsCores() {
+        assertEquals(1, com.putyscale.app.domain.model.ParallelFramesOption.X1.resolve(8))
+        assertEquals(2, com.putyscale.app.domain.model.ParallelFramesOption.X2.resolve(8))
+        assertEquals(4, com.putyscale.app.domain.model.ParallelFramesOption.X4.resolve(8))
+        assertEquals(4, com.putyscale.app.domain.model.ParallelFramesOption.AUTO.resolve(8))
+        assertEquals(8, com.putyscale.app.domain.model.ParallelFramesOption.MAX.resolve(8))
+    }
 }

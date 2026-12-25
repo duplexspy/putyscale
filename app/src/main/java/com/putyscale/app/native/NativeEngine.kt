@@ -104,6 +104,29 @@ object NativeEngine {
         motionBlur: Boolean
     ): Int
 
+    /** Fast multi-threaded native YUV_420_888 planes -> tightly packed RGBA_8888. */
+    private external fun nativeYuvPlanesToRgba(
+        yBuf: ByteBuffer, yRowStride: Int, yPixelStride: Int,
+        uBuf: ByteBuffer, uRowStride: Int, uPixelStride: Int,
+        vBuf: ByteBuffer, vRowStride: Int, vPixelStride: Int,
+        cropLeft: Int, cropTop: Int, cropW: Int, cropH: Int,
+        destRgba: ByteBuffer, targetW: Int, targetH: Int
+    ): Boolean
+
+    /** Fast multi-threaded native RGBA_8888 -> YUV_420_888 Image planes. */
+    private external fun nativeRgbaToYuvPlanes(
+        rgbaBuf: ByteBuffer, width: Int, height: Int,
+        yBuf: ByteBuffer, yRowStride: Int, yPixelStride: Int,
+        uBuf: ByteBuffer, uRowStride: Int, uPixelStride: Int,
+        vBuf: ByteBuffer, vRowStride: Int, vPixelStride: Int
+    ): Boolean
+
+    /** Fast multi-threaded native RGBA_8888 -> packed YUV420 (0=NV12, 1=NV21, 2=I420). */
+    private external fun nativeRgbaToYuvBuffer(
+        rgbaBuf: ByteBuffer, width: Int, height: Int,
+        destYuv: ByteBuffer, formatMode: Int
+    ): Boolean
+
     // -------------------------------------------------------------------------
     // Safe Kotlin wrappers
     // -------------------------------------------------------------------------
@@ -247,6 +270,68 @@ object NativeEngine {
             ) == 0
         } catch (t: Throwable) {
             Log.e(TAG, "nativeInterpolateFrame failed", t)
+            false
+        }
+    }
+
+    fun yuvPlanesToRgba(
+        yBuf: ByteBuffer, yRowStride: Int, yPixelStride: Int,
+        uBuf: ByteBuffer, uRowStride: Int, uPixelStride: Int,
+        vBuf: ByteBuffer, vRowStride: Int, vPixelStride: Int,
+        cropLeft: Int, cropTop: Int, cropW: Int, cropH: Int,
+        destRgba: ByteBuffer, targetW: Int, targetH: Int
+    ): Boolean {
+        if (!isLibraryLoaded || !yBuf.isDirect || !uBuf.isDirect || !vBuf.isDirect || !destRgba.isDirect) {
+            return false
+        }
+        return try {
+            nativeYuvPlanesToRgba(
+                yBuf, yRowStride, yPixelStride,
+                uBuf, uRowStride, uPixelStride,
+                vBuf, vRowStride, vPixelStride,
+                cropLeft, cropTop, cropW, cropH,
+                destRgba, targetW, targetH
+            )
+        } catch (t: Throwable) {
+            Log.w(TAG, "nativeYuvPlanesToRgba failed", t)
+            false
+        }
+    }
+
+    fun rgbaToYuvPlanes(
+        rgbaBuf: ByteBuffer, width: Int, height: Int,
+        yBuf: ByteBuffer, yRowStride: Int, yPixelStride: Int,
+        uBuf: ByteBuffer, uRowStride: Int, uPixelStride: Int,
+        vBuf: ByteBuffer, vRowStride: Int, vPixelStride: Int
+    ): Boolean {
+        if (!isLibraryLoaded || !rgbaBuf.isDirect || !yBuf.isDirect || !uBuf.isDirect || !vBuf.isDirect) {
+            return false
+        }
+        return try {
+            nativeRgbaToYuvPlanes(
+                rgbaBuf, width, height,
+                yBuf, yRowStride, yPixelStride,
+                uBuf, uRowStride, uPixelStride,
+                vBuf, vRowStride, vPixelStride
+            )
+        } catch (t: Throwable) {
+            Log.w(TAG, "nativeRgbaToYuvPlanes failed", t)
+            false
+        }
+    }
+
+    /** formatMode: 0=NV12, 1=NV21, 2=I420 */
+    fun rgbaToYuvBuffer(
+        rgbaBuf: ByteBuffer, width: Int, height: Int,
+        destYuv: ByteBuffer, formatMode: Int
+    ): Boolean {
+        if (!isLibraryLoaded || !rgbaBuf.isDirect || !destYuv.isDirect) {
+            return false
+        }
+        return try {
+            nativeRgbaToYuvBuffer(rgbaBuf, width, height, destYuv, formatMode)
+        } catch (t: Throwable) {
+            Log.w(TAG, "nativeRgbaToYuvBuffer failed", t)
             false
         }
     }

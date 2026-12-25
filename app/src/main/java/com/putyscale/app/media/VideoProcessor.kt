@@ -28,12 +28,21 @@ import com.putyscale.app.domain.model.TwixtorMode
 import com.putyscale.app.domain.model.UhdMode
 import com.putyscale.app.domain.repository.ModelRepository
 import com.putyscale.app.native.NativeEngine
+import com.putyscale.app.utils.DeviceCapabilityScanner
+import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.coroutineContext
 import kotlin.math.abs
 import kotlin.math.max
@@ -455,27 +464,49 @@ class VideoProcessor(
                 audioFormat = audioFormat
             )
 
-            // Reusable direct RGBA buffers (native-res + optional upscaled-res) to keep RAM bounded.
+            // Hardware-aware concurrent multi-frame batch setup (inspired by Abug).
+            val deviceProfile = DeviceCapabilityScanner.scan(context)
+            val requestedParallel = request.engineSettings.parallelFrames.resolve(deviceProfile.cpuCores)
+            // Note: on Vulkan ncnn neural models, keep batch modest if VRAM is tight; Instant/CPU scales up cleanly.
+            val batchCapacity = requestedParallel.coerceIn(1, deviceProfile.maxParallelFrames)
             val nativeByteCount = nativeW * nativeH * 4
-            var prevRgba = ByteBuffer.allocateDirect(nativeByteCount).order(ByteOrder.nativeOrder())
-            var currRgba = ByteBuffer.allocateDirect(nativeByteCount).order(ByteOrder.nativeOrder())
-            val interpRgba = if (applyTwixtor) {
-                ByteBuffer.allocateDirect(nativeByteCount).order(ByteOrder.nativeOrder())
-            } else {
-                null
-            }
             val scaledW = nativeW * upscaleScale
             val scaledH = nativeH * upscaleScale
-            val upscaledRgba = if (applyUpscale) {
-                ByteBuffer.allocateDirect(scaledW * scaledH * 4).order(ByteOrder.nativeOrder())
-            } else {
-                null
+            val poolCapacity = (batchCapacity * 2 + 6).coerceAtLeast(8)
+            val inputPool = Array(poolCapacity) {
+                ByteBuffer.allocateDirect(nativeByteCount).order(ByteOrder.nativeOrder())
             }
-            val encoderRgba = if (scaledW != encW || scaledH != encH) {
-                ByteBuffer.allocateDirect(encW * encH * 4).order(ByteOrder.nativeOrder())
-            } else {
-                null
+            var poolCursor = 0
+
+            data class BatchJob(
+                val frameNo: Long,
+                val primaryBuf: ByteBuffer,
+                val secondaryBuf: ByteBuffer?,
+                val timestep: Float,
+                val isIntermediate: Boolean,
+                val stage: ProcessingStage
+            )
+
+            class WorkerSlot(
+                val interpRgba: ByteBuffer? = if (applyTwixtor) {
+                    ByteBuffer.allocateDirect(nativeByteCount).order(ByteOrder.nativeOrder())
+                } else null,
+                val upscaledRgba: ByteBuffer? = if (applyUpscale) {
+                    ByteBuffer.allocateDirect(scaledW * scaledH * 4).order(ByteOrder.nativeOrder())
+                } else null,
+                val encoderRgba: ByteBuffer? = if (scaledW != encW || scaledH != encH) {
+                    ByteBuffer.allocateDirect(encW * encH * 4).order(ByteOrder.nativeOrder())
+                } else null
+            )
+
+            val workerSlots = Array(batchCapacity) { WorkerSlot() }
+            val workerIdCounter = AtomicInteger(1)
+            val workerExecutor: ExecutorService = Executors.newFixedThreadPool(batchCapacity) { runnable ->
+                Thread(runnable, "PutyScaleWorker-${workerIdCounter.getAndIncrement()}").apply {
+                    priority = (Thread.NORM_PRIORITY + 1).coerceAtMost(Thread.MAX_PRIORITY)
+                }
             }
+            val workerDispatcher: ExecutorCoroutineDispatcher = workerExecutor.asCoroutineDispatcher()
 
             val fpsBoostFactor = if (applyTwixtor && request.twixtorConfig.mode == TwixtorMode.FPS_BOOST) {
                 SpeedRampMath.resolveFpsBoostFactor(inputFps, request.twixtorConfig)
@@ -489,7 +520,7 @@ class VideoProcessor(
             var inputFrameIndex = 0
             var outputFrameIndex = 0L
             var pendingSlowMoFrames = 0f
-            var hasPrev = false
+            var prevInputBuf: ByteBuffer? = null
             var outputThumbPath: String? = null
             var lastVideoPtsUs = 0L
             var dedupedFrames = 0
@@ -530,17 +561,46 @@ class VideoProcessor(
                 }
             }
 
-            suspend fun emitProcessedFrame(nativeFrame: ByteBuffer) {
-                val ptsUs = (outputFrameIndex * 1_000_000.0 / outputFps.toDouble()).toLong()
-                lastVideoPtsUs = ptsUs
+            fun runJobOnSlot(job: BatchJob, slot: WorkerSlot): ByteBuffer {
+                val nativeSource: ByteBuffer = if (job.isIntermediate && job.secondaryBuf != null) {
+                    val outBuf = slot.interpRgba ?: job.primaryBuf
+                    val f0 = job.primaryBuf.duplicate().apply { rewind() }
+                    val f1 = job.secondaryBuf.duplicate().apply { rewind() }
+                    outBuf.clear()
+                    val ok = if (rifeLoaded) {
+                        NativeEngine.interpolateFrame(
+                            frame0Rgba = f0,
+                            frame1Rgba = f1,
+                            outRgba = outBuf,
+                            width = nativeW,
+                            height = nativeH,
+                            timestep = job.timestep,
+                            motionBlur = request.twixtorConfig.motionBlur
+                        )
+                    } else {
+                        false
+                    }
+                    if (!ok) {
+                        kotlinBlendRgba(
+                            frame0 = f0,
+                            frame1 = f1,
+                            out = outBuf,
+                            t = job.timestep,
+                            motionBlur = request.twixtorConfig.motionBlur
+                        )
+                    }
+                    outBuf
+                } else {
+                    job.primaryBuf.duplicate().apply { rewind() }
+                }
 
-                val readyBuffer: ByteBuffer = if (applyUpscale && upscaledRgba != null) {
-                    nativeFrame.rewind()
-                    upscaledRgba.clear()
+                return if (applyUpscale && slot.upscaledRgba != null) {
+                    val srcDup = nativeSource.duplicate().apply { rewind() }
+                    slot.upscaledRgba.clear()
                     val ok = if (upscalerLoaded) {
                         NativeEngine.upscaleFrame(
-                            inRgba = nativeFrame,
-                            outRgba = upscaledRgba,
+                            inRgba = srcDup,
+                            outRgba = slot.upscaledRgba,
                             width = nativeW,
                             height = nativeH,
                             scale = upscaleScale,
@@ -552,8 +612,8 @@ class VideoProcessor(
                     }
                     if (!ok) {
                         kotlinUpscaleRgba(
-                            inRgba = nativeFrame,
-                            outRgba = upscaledRgba,
+                            inRgba = srcDup,
+                            outRgba = slot.upscaledRgba,
                             inW = nativeW,
                             inH = nativeH,
                             outW = scaledW,
@@ -561,182 +621,242 @@ class VideoProcessor(
                             denoiseLevel = request.upscaleConfig.denoiseLevel.level
                         )
                     }
-                    if (encoderRgba != null) {
-                        kotlinDownsampleRgba(upscaledRgba, scaledW, scaledH, encoderRgba, encW, encH)
-                        encoderRgba
+                    if (slot.encoderRgba != null) {
+                        kotlinDownsampleRgba(slot.upscaledRgba, scaledW, scaledH, slot.encoderRgba, encW, encH)
+                        slot.encoderRgba
                     } else {
-                        upscaledRgba
+                        slot.upscaledRgba
                     }
                 } else {
-                    if (encoderRgba != null) {
-                        kotlinDownsampleRgba(nativeFrame, nativeW, nativeH, encoderRgba, encW, encH)
-                        encoderRgba
+                    if (slot.encoderRgba != null) {
+                        kotlinDownsampleRgba(nativeSource, nativeW, nativeH, slot.encoderRgba, encW, encH)
+                        slot.encoderRgba
                     } else {
-                        nativeFrame
+                        nativeSource
                     }
                 }
-
-                // Capture output thumbnail from first encoded frame.
-                if (outputThumbPath == null) {
-                    outputThumbPath = saveRgbaThumbnail(context, readyBuffer, encW, encH)
-                }
-
-                activeEncoder.encodeFrame(readyBuffer, encW, encH, ptsUs)
-                pumpAudioUpTo(ptsUs)
-                outputFrameIndex++
             }
 
             val totalExpectedOut = max(
                 2,
                 ((estimate.durationMs.coerceAtLeast(1000L) / 1000.0) * outputFps).roundToInt()
             )
+            var nextJobFrameNo = 0L
+            val pendingJobs = ArrayList<BatchJob>(batchCapacity)
+            val batchOutLabel = if (batchCapacity > 1) "$outLabel · ${batchCapacity}× parallel" else outLabel
 
-            // Main decode -> analyze -> RIFE -> upscale -> encode loop.
-            while (true) {
-                coroutineContext.ensureActive()
-                waitIfPaused()
+            suspend fun flushBatch() {
+                if (pendingJobs.isEmpty()) return
+                val jobsSnapshot = ArrayList(pendingJobs)
+                pendingJobs.clear()
 
-                val delayMs = throttleDelayMs()
-                if (delayMs > 0L) {
-                    delay(delayMs)
-                }
-
-                val decoded = decoder.nextFrameInto(currRgba, nativeW, nativeH)
-                if (!decoded) break
-
-                if (!hasPrev) {
-                    emitProcessedFrame(currRgba)
-                    val tmp = prevRgba
-                    prevRgba = currRgba
-                    currRgba = tmp
-                    hasPrev = true
-                    inputFrameIndex++
-                    continue
-                }
-
-                val elapsedSec = max(0.05f, (System.currentTimeMillis() - startWallMs) / 1000f)
-                val currentFps = outputFrameIndex / elapsedSec
-                val remainingOut = (totalExpectedOut - outputFrameIndex.toInt()).coerceAtLeast(0)
-                val etaSec = if (currentFps > 0.05f) (remainingOut / currentFps).toLong() else 0L
-                val progressFraction = (inputFrameIndex.toFloat() / estimatedInputFrames.toFloat())
-                    .coerceIn(0.03f, 0.94f)
-
-                if (!applyTwixtor) {
-                    onUpdate(
-                        ProcessorUpdate(
-                            stage = ProcessingStage.UPSCALE,
-                            progress = progressFraction,
-                            processedFrames = outputFrameIndex.toInt(),
-                            totalFrames = totalExpectedOut,
-                            currentFps = currentFps,
-                            etaSeconds = etaSec,
-                            outputLabel = outLabel
-                        )
-                    )
-                    emitProcessedFrame(currRgba)
+                val completedPairs = if (jobsSnapshot.size == 1) {
+                    val buf = runJobOnSlot(jobsSnapshot[0], workerSlots[0])
+                    listOf(jobsSnapshot[0] to buf)
                 } else {
-                    // Step 1: Frame analysis (Anime Dedupe + Scene-Cut Guard).
-                    prevRgba.rewind()
-                    currRgba.rewind()
-                    val (ssim, histDiff) = if (NativeEngine.isLibraryLoaded) {
-                        NativeEngine.analyzeFramePair(prevRgba, currRgba, nativeW, nativeH)
-                    } else {
-                        kotlinAnalyzeFramePair(prevRgba, currRgba, nativeW, nativeH)
+                    coroutineScope {
+                        jobsSnapshot.mapIndexed { idx, job ->
+                            val slot = workerSlots[idx]
+                            async(workerDispatcher) {
+                                job to runJobOnSlot(job, slot)
+                            }
+                        }.awaitAll()
                     }
-                    val isSceneCut = histDiff >= sceneCutThreshold
-                    val isDuplicate = request.twixtorConfig.animeDedupe && ssim >= DUPE_SSIM_THRESHOLD && !isSceneCut
-                    if (isSceneCut) sceneCutsDetected++
-                    if (isDuplicate) dedupedFrames++
+                }
 
-                    val stage = when {
-                        isDuplicate -> ProcessingStage.DEDUPE
-                        applyUpscale && (inputFrameIndex % 2 == 1) -> ProcessingStage.UPSCALE
-                        else -> ProcessingStage.RIFE
+                // Strictly preserve monotonic frame order before feeding MediaCodec encoder.
+                val sorted = completedPairs.sortedBy { it.first.frameNo }
+                for ((job, readyBuffer) in sorted) {
+                    coroutineContext.ensureActive()
+                    val ptsUs = (outputFrameIndex * 1_000_000.0 / outputFps.toDouble()).toLong()
+                    lastVideoPtsUs = ptsUs
+                    if (outputThumbPath == null) {
+                        outputThumbPath = saveRgbaThumbnail(context, readyBuffer, encW, encH)
                     }
+                    activeEncoder.encodeFrame(readyBuffer, encW, encH, ptsUs)
+                    pumpAudioUpTo(ptsUs)
+                    outputFrameIndex++
+
+                    val elapsedSec = max(0.05f, (System.currentTimeMillis() - startWallMs) / 1000f)
+                    val currentFps = outputFrameIndex / elapsedSec
+                    val remainingOut = (totalExpectedOut - outputFrameIndex.toInt()).coerceAtLeast(0)
+                    val etaSec = if (currentFps > 0.05f) (remainingOut / currentFps).toLong() else 0L
+                    val progressFraction = (inputFrameIndex.toFloat() / estimatedInputFrames.toFloat())
+                        .coerceIn(0.03f, 0.94f)
                     onUpdate(
                         ProcessorUpdate(
-                            stage = stage,
+                            stage = job.stage,
                             progress = progressFraction,
                             processedFrames = outputFrameIndex.toInt(),
                             totalFrames = totalExpectedOut,
                             currentFps = currentFps,
                             etaSeconds = etaSec,
-                            outputLabel = outLabel
+                            outputLabel = batchOutLabel
                         )
                     )
+                }
+            }
 
-                    var emitCurrent = true
-                    val timesteps: List<Float> = when (request.twixtorConfig.mode) {
-                        TwixtorMode.FPS_BOOST -> fpsBoostTimesteps
-                        TwixtorMode.SLOW_MO -> {
-                            val normT = (inputFrameIndex.toFloat() / estimatedInputFrames.toFloat()).coerceIn(0f, 1f)
-                            val speed = when (request.twixtorConfig.slowMoSpeed) {
-                                SlowMoSpeed.CURVE -> SpeedRampMath.evaluateSpeedAt(
-                                    request.twixtorConfig.speedRampCurve,
-                                    normT
-                                )
-                                else -> request.twixtorConfig.slowMoSpeed.speedMultiplier
-                            }.coerceIn(SpeedRampMath.MIN_SPEED, SpeedRampMath.MAX_SPEED)
+            try {
+                // Main decode -> analyze -> batch queue -> concurrent worker pool -> ordered encode loop.
+                while (true) {
+                    coroutineContext.ensureActive()
+                    waitIfPaused()
 
-                            pendingSlowMoFrames += (1f / speed)
-                            val totalEmit = pendingSlowMoFrames.toInt().coerceAtLeast(0)
-                            pendingSlowMoFrames -= totalEmit
-                            if (totalEmit == 0) {
-                                emitCurrent = false
-                                emptyList()
-                            } else {
-                                (1 until totalEmit).map { k -> k.toFloat() / totalEmit.toFloat() }
-                            }
-                        }
+                    val delayMs = throttleDelayMs()
+                    if (delayMs > 0L) {
+                        delay(delayMs)
                     }
 
-                    for (t in timesteps) {
-                        coroutineContext.ensureActive()
-                        if (isSceneCut) {
-                            emitProcessedFrame(if (t < 0.5f) prevRgba else currRgba)
-                        } else if (isDuplicate) {
-                            emitProcessedFrame(prevRgba)
+                    val currBuf = inputPool[poolCursor % poolCapacity]
+                    poolCursor++
+                    val decoded = decoder.nextFrameInto(currBuf, nativeW, nativeH)
+                    if (!decoded) break
+
+                    val prevBuf = prevInputBuf
+                    if (prevBuf == null) {
+                        pendingJobs.add(
+                            BatchJob(
+                                frameNo = nextJobFrameNo++,
+                                primaryBuf = currBuf,
+                                secondaryBuf = null,
+                                timestep = 0f,
+                                isIntermediate = false,
+                                stage = if (applyUpscale) ProcessingStage.UPSCALE else ProcessingStage.ENCODE
+                            )
+                        )
+                        if (pendingJobs.size >= batchCapacity) flushBatch()
+                        prevInputBuf = currBuf
+                        inputFrameIndex++
+                        continue
+                    }
+
+                    if (!applyTwixtor) {
+                        pendingJobs.add(
+                            BatchJob(
+                                frameNo = nextJobFrameNo++,
+                                primaryBuf = currBuf,
+                                secondaryBuf = null,
+                                timestep = 0f,
+                                isIntermediate = false,
+                                stage = ProcessingStage.UPSCALE
+                            )
+                        )
+                        if (pendingJobs.size >= batchCapacity) flushBatch()
+                    } else {
+                        // Frame analysis (Anime Dedupe + Scene-Cut Guard).
+                        val prevDup = prevBuf.duplicate().apply { rewind() }
+                        val currDup = currBuf.duplicate().apply { rewind() }
+                        val (ssim, histDiff) = if (NativeEngine.isLibraryLoaded) {
+                            NativeEngine.analyzeFramePair(prevDup, currDup, nativeW, nativeH)
                         } else {
-                            val outBuf = interpRgba ?: currRgba
-                            prevRgba.rewind()
-                            currRgba.rewind()
-                            outBuf.clear()
-                            val ok = if (rifeLoaded) {
-                                NativeEngine.interpolateFrame(
-                                    frame0Rgba = prevRgba,
-                                    frame1Rgba = currRgba,
-                                    outRgba = outBuf,
-                                    width = nativeW,
-                                    height = nativeH,
-                                    timestep = t,
-                                    motionBlur = request.twixtorConfig.motionBlur
+                            kotlinAnalyzeFramePair(prevDup, currDup, nativeW, nativeH)
+                        }
+                        val isSceneCut = histDiff >= sceneCutThreshold
+                        val isDuplicate = request.twixtorConfig.animeDedupe && ssim >= DUPE_SSIM_THRESHOLD && !isSceneCut
+                        if (isSceneCut) sceneCutsDetected++
+                        if (isDuplicate) dedupedFrames++
+
+                        val stage = when {
+                            isDuplicate -> ProcessingStage.DEDUPE
+                            applyUpscale && (inputFrameIndex % 2 == 1) -> ProcessingStage.UPSCALE
+                            else -> ProcessingStage.RIFE
+                        }
+
+                        var emitCurrent = true
+                        val timesteps: List<Float> = when (request.twixtorConfig.mode) {
+                            TwixtorMode.FPS_BOOST -> fpsBoostTimesteps
+                            TwixtorMode.SLOW_MO -> {
+                                val normT = (inputFrameIndex.toFloat() / estimatedInputFrames.toFloat()).coerceIn(0f, 1f)
+                                val speed = when (request.twixtorConfig.slowMoSpeed) {
+                                    SlowMoSpeed.CURVE -> SpeedRampMath.evaluateSpeedAt(
+                                        request.twixtorConfig.speedRampCurve,
+                                        normT
+                                    )
+                                    else -> request.twixtorConfig.slowMoSpeed.speedMultiplier
+                                }.coerceIn(SpeedRampMath.MIN_SPEED, SpeedRampMath.MAX_SPEED)
+
+                                pendingSlowMoFrames += (1f / speed)
+                                val totalEmit = pendingSlowMoFrames.toInt().coerceAtLeast(0)
+                                pendingSlowMoFrames -= totalEmit
+                                if (totalEmit == 0) {
+                                    emitCurrent = false
+                                    emptyList()
+                                } else {
+                                    (1 until totalEmit).map { k -> k.toFloat() / totalEmit.toFloat() }
+                                }
+                            }
+                        }
+
+                        for (t in timesteps) {
+                            coroutineContext.ensureActive()
+                            if (isSceneCut) {
+                                pendingJobs.add(
+                                    BatchJob(
+                                        frameNo = nextJobFrameNo++,
+                                        primaryBuf = if (t < 0.5f) prevBuf else currBuf,
+                                        secondaryBuf = null,
+                                        timestep = 0f,
+                                        isIntermediate = false,
+                                        stage = stage
+                                    )
+                                )
+                            } else if (isDuplicate) {
+                                pendingJobs.add(
+                                    BatchJob(
+                                        frameNo = nextJobFrameNo++,
+                                        primaryBuf = prevBuf,
+                                        secondaryBuf = null,
+                                        timestep = 0f,
+                                        isIntermediate = false,
+                                        stage = ProcessingStage.DEDUPE
+                                    )
                                 )
                             } else {
-                                false
-                            }
-                            if (!ok) {
-                                kotlinBlendRgba(
-                                    frame0 = prevRgba,
-                                    frame1 = currRgba,
-                                    out = outBuf,
-                                    t = t,
-                                    motionBlur = request.twixtorConfig.motionBlur
+                                pendingJobs.add(
+                                    BatchJob(
+                                        frameNo = nextJobFrameNo++,
+                                        primaryBuf = prevBuf,
+                                        secondaryBuf = currBuf,
+                                        timestep = t,
+                                        isIntermediate = true,
+                                        stage = stage
+                                    )
                                 )
                             }
-                            emitProcessedFrame(outBuf)
+                            if (pendingJobs.size >= batchCapacity) flushBatch()
+                        }
+
+                        if (emitCurrent) {
+                            pendingJobs.add(
+                                BatchJob(
+                                    frameNo = nextJobFrameNo++,
+                                    primaryBuf = currBuf,
+                                    secondaryBuf = null,
+                                    timestep = 0f,
+                                    isIntermediate = false,
+                                    stage = if (applyUpscale) ProcessingStage.UPSCALE else stage
+                                )
+                            )
+                            if (pendingJobs.size >= batchCapacity) flushBatch()
                         }
                     }
 
-                    if (emitCurrent) {
-                        emitProcessedFrame(currRgba)
-                    }
+                    prevInputBuf = currBuf
+                    inputFrameIndex++
                 }
 
-                // Swap prev and curr buffers without allocating.
-                val tmp = prevRgba
-                prevRgba = currRgba
-                currRgba = tmp
-                inputFrameIndex++
+                // Flush any remaining queued frames.
+                flushBatch()
+            } finally {
+                try {
+                    workerDispatcher.close()
+                } catch (_: Throwable) {
+                }
+                try {
+                    workerExecutor.shutdownNow()
+                } catch (_: Throwable) {
+                }
             }
 
             if (outputFrameIndex == 0L) {
@@ -1890,7 +2010,24 @@ private fun yuvImageToRgba(image: Image, destRgba: ByteBuffer, targetW: Int, tar
     val vRowStride = vPlane.rowStride
     val vPixStride = vPlane.pixelStride
 
+    // Fast path: multi-threaded C++ conversion (20-100x faster than per-pixel Kotlin loops)
     destRgba.clear()
+    yBuf.rewind()
+    uBuf.rewind()
+    vBuf.rewind()
+    if (NativeEngine.yuvPlanesToRgba(
+            yBuf, yRowStride, yPixStride,
+            uBuf, uRowStride, uPixStride,
+            vBuf, vRowStride, vPixStride,
+            crop.left, crop.top, imgW, imgH,
+            destRgba, targetW, targetH
+        )
+    ) {
+        destRgba.position(0)
+        destRgba.limit(targetW * targetH * 4)
+        return
+    }
+
     val limitW = min(targetW, imgW)
     val limitH = min(targetH, imgH)
 
@@ -1941,6 +2078,20 @@ private fun writeRgbaToYuvImage(rgba: ByteBuffer, width: Int, height: Int, image
     val vRowStride = vPlane.rowStride
     val vPixStride = vPlane.pixelStride
 
+    // Fast path: multi-threaded C++ conversion directly into MediaCodec input Image planes
+    yBuf.rewind()
+    uBuf.rewind()
+    vBuf.rewind()
+    if (NativeEngine.rgbaToYuvPlanes(
+            rgba, width, height,
+            yBuf, yRowStride, yPixStride,
+            uBuf, uRowStride, uPixStride,
+            vBuf, vRowStride, vPixStride
+        )
+    ) {
+        return
+    }
+
     for (row in 0 until height) {
         val yRowOffset = row * yRowStride
         val uvRowOffsetU = (row shr 1) * uRowStride
@@ -1975,6 +2126,11 @@ private fun writeRgbaToYuvBuffer(
 ) {
     rgba.rewind()
     val frameSize = width * height
+    if (NativeEngine.rgbaToYuvBuffer(rgba, width, height, destYuv, if (semiPlanar) 0 else 2)) {
+        destYuv.position(0)
+        destYuv.limit(min(destYuv.capacity(), frameSize * 3 / 2))
+        return
+    }
     val uvPlaneSize = frameSize / 4
     var yPos = 0
     var uPos = frameSize

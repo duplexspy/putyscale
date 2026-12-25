@@ -4,8 +4,10 @@
 #include <cstdint>
 #include <limits>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 
+#include "color_convert.h"
 #include "engine_common.h"
 #include "frame_analyzer.h"
 #include "rife_ncnn.h"
@@ -15,7 +17,7 @@ namespace {
 
 using namespace putyscale;
 
-std::mutex g_engineMutex;
+std::shared_mutex g_engineMutex;
 bool g_gpuProbed = false;
 bool g_initialized = false;
 bool g_useVulkan = true;
@@ -98,7 +100,7 @@ Java_com_putyscale_app_native_NativeEngine_nativeGetGpuInfoString(
     JNIEnv* env,
     jobject /* thiz */
 ) {
-    std::lock_guard<std::mutex> lock(g_engineMutex);
+    std::unique_lock<std::shared_mutex> lock(g_engineMutex);
     ensureGpuProbedLocked();
 
     const std::string formatted =
@@ -119,7 +121,7 @@ Java_com_putyscale_app_native_NativeEngine_nativeInitEngine(
     jboolean useVulkan,
     jboolean useFp16
 ) {
-    std::lock_guard<std::mutex> lock(g_engineMutex);
+    std::unique_lock<std::shared_mutex> lock(g_engineMutex);
     ensureGpuProbedLocked();
 
     g_useVulkan = (useVulkan == JNI_TRUE) && g_gpuInfo.vulkanSupported;
@@ -142,7 +144,7 @@ Java_com_putyscale_app_native_NativeEngine_nativeReleaseEngine(
     JNIEnv* /* env */,
     jobject /* thiz */
 ) {
-    std::lock_guard<std::mutex> lock(g_engineMutex);
+    std::unique_lock<std::shared_mutex> lock(g_engineMutex);
     g_upscaler.release();
     g_rife.release();
     g_initialized = false;
@@ -161,7 +163,7 @@ Java_com_putyscale_app_native_NativeEngine_nativeLoadUpscaler(
     jint tileSize,
     jboolean useFp16
 ) {
-    std::lock_guard<std::mutex> lock(g_engineMutex);
+    std::unique_lock<std::shared_mutex> lock(g_engineMutex);
     ensureGpuProbedLocked();
     if (!g_initialized) {
         g_upscaler.configure(g_gpuInfo.vulkanSupported, g_gpuInfo.fp16Supported,
@@ -196,7 +198,7 @@ Java_com_putyscale_app_native_NativeEngine_nativeLoadRife(
     jint uhdMode,
     jboolean useFp16
 ) {
-    std::lock_guard<std::mutex> lock(g_engineMutex);
+    std::unique_lock<std::shared_mutex> lock(g_engineMutex);
     ensureGpuProbedLocked();
     if (!g_initialized) {
         g_rife.configure(g_gpuInfo.vulkanSupported, g_gpuInfo.fp16Supported);
@@ -278,7 +280,7 @@ Java_com_putyscale_app_native_NativeEngine_nativeUpscaleFrame(
         return ENGINE_ERR_BUFFER_TOO_SMALL;
     }
 
-    std::lock_guard<std::mutex> lock(g_engineMutex);
+    std::shared_lock<std::shared_mutex> lock(g_engineMutex);
     return g_upscaler.upscale(
         inPtr,
         outPtr,
@@ -316,7 +318,7 @@ Java_com_putyscale_app_native_NativeEngine_nativeInterpolateFrame(
         return ENGINE_ERR_BUFFER_TOO_SMALL;
     }
 
-    std::lock_guard<std::mutex> lock(g_engineMutex);
+    std::shared_lock<std::shared_mutex> lock(g_engineMutex);
     return g_rife.interpolate(
         f0Ptr,
         f1Ptr,
@@ -326,6 +328,89 @@ Java_com_putyscale_app_native_NativeEngine_nativeInterpolateFrame(
         static_cast<float>(timestep),
         motionBlur == JNI_TRUE
     );
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_putyscale_app_native_NativeEngine_nativeYuvPlanesToRgba(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jobject yBuf, jint yRowStride, jint yPixelStride,
+    jobject uBuf, jint uRowStride, jint uPixelStride,
+    jobject vBuf, jint vRowStride, jint vPixelStride,
+    jint cropLeft, jint cropTop, jint cropW, jint cropH,
+    jobject destRgba, jint targetW, jint targetH
+) {
+    size_t outBytes = 0;
+    if (!computeRgbaBufferBytes(static_cast<int>(targetW), static_cast<int>(targetH), outBytes)) {
+        return JNI_FALSE;
+    }
+    const auto* yPtr = static_cast<const uint8_t*>(yBuf ? env->GetDirectBufferAddress(yBuf) : nullptr);
+    const auto* uPtr = static_cast<const uint8_t*>(uBuf ? env->GetDirectBufferAddress(uBuf) : nullptr);
+    const auto* vPtr = static_cast<const uint8_t*>(vBuf ? env->GetDirectBufferAddress(vBuf) : nullptr);
+    auto* outPtr = getValidatedDirectBuffer(env, destRgba, outBytes);
+    if (!yPtr || !uPtr || !vPtr || !outPtr) {
+        return JNI_FALSE;
+    }
+    return putyscale::yuvPlanesToRgba(
+        yPtr, static_cast<int>(yRowStride), static_cast<int>(yPixelStride),
+        uPtr, static_cast<int>(uRowStride), static_cast<int>(uPixelStride),
+        vPtr, static_cast<int>(vRowStride), static_cast<int>(vPixelStride),
+        static_cast<int>(cropLeft), static_cast<int>(cropTop),
+        static_cast<int>(cropW), static_cast<int>(cropH),
+        outPtr, static_cast<int>(targetW), static_cast<int>(targetH)
+    ) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_putyscale_app_native_NativeEngine_nativeRgbaToYuvPlanes(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jobject rgbaBuf, jint width, jint height,
+    jobject yBuf, jint yRowStride, jint yPixelStride,
+    jobject uBuf, jint uRowStride, jint uPixelStride,
+    jobject vBuf, jint vRowStride, jint vPixelStride
+) {
+    size_t inBytes = 0;
+    if (!computeRgbaBufferBytes(static_cast<int>(width), static_cast<int>(height), inBytes)) {
+        return JNI_FALSE;
+    }
+    const auto* rgbaPtr = getValidatedDirectBuffer(env, rgbaBuf, inBytes);
+    auto* yPtr = static_cast<uint8_t*>(yBuf ? env->GetDirectBufferAddress(yBuf) : nullptr);
+    auto* uPtr = static_cast<uint8_t*>(uBuf ? env->GetDirectBufferAddress(uBuf) : nullptr);
+    auto* vPtr = static_cast<uint8_t*>(vBuf ? env->GetDirectBufferAddress(vBuf) : nullptr);
+    if (!rgbaPtr || !yPtr || !uPtr || !vPtr) {
+        return JNI_FALSE;
+    }
+    return putyscale::rgbaToYuvPlanes(
+        rgbaPtr, static_cast<int>(width), static_cast<int>(height),
+        yPtr, static_cast<int>(yRowStride), static_cast<int>(yPixelStride),
+        uPtr, static_cast<int>(uRowStride), static_cast<int>(uPixelStride),
+        vPtr, static_cast<int>(vRowStride), static_cast<int>(vPixelStride)
+    ) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_putyscale_app_native_NativeEngine_nativeRgbaToYuvBuffer(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jobject rgbaBuf, jint width, jint height,
+    jobject destYuv, jint formatMode
+) {
+    const int w = static_cast<int>(width);
+    const int h = static_cast<int>(height);
+    size_t inBytes = 0;
+    if (!computeRgbaBufferBytes(w, h, inBytes)) {
+        return JNI_FALSE;
+    }
+    const size_t yuvBytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 3 / 2;
+    const auto* rgbaPtr = getValidatedDirectBuffer(env, rgbaBuf, inBytes);
+    auto* yuvPtr = getValidatedDirectBuffer(env, destYuv, yuvBytes);
+    if (!rgbaPtr || !yuvPtr) {
+        return JNI_FALSE;
+    }
+    return putyscale::rgbaToYuvBuffer(
+        rgbaPtr, w, h, yuvPtr, static_cast<int>(formatMode)
+    ) ? JNI_TRUE : JNI_FALSE;
 }
 
 }  // extern "C"

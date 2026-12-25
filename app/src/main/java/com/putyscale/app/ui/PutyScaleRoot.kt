@@ -188,4 +188,61 @@ fun PutyScaleRoot(
             onDismiss = actions::dismissMissingModelPrompt
         )
     }
+
+    if (state.showUpdateDialog) {
+        val upd = state.updateState
+        val info = when (upd) {
+            is com.putyscale.app.data.update.AppUpdateState.Available -> upd.info
+            is com.putyscale.app.data.update.AppUpdateState.Downloading -> upd.info
+            is com.putyscale.app.data.update.AppUpdateState.ReadyToInstall -> upd.info
+            else -> null
+        }
+        if (info != null) {
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = actions::dismissUpdateDialog,
+                containerColor = SurfacePlumElevated,
+                titleContentColor = TextPrimary,
+                textContentColor = com.putyscale.app.ui.theme.TextSecondary,
+                title = {
+                    androidx.compose.material3.Text("Update Available · ${info.tagName}")
+                },
+                text = {
+                    androidx.compose.foundation.layout.Column {
+                        androidx.compose.material3.Text(info.releaseNotes.take(450))
+                        if (upd is com.putyscale.app.data.update.AppUpdateState.Downloading) {
+                            androidx.compose.foundation.layout.Spacer(
+                                androidx.compose.ui.Modifier.padding(top = 12.dp)
+                            )
+                            androidx.compose.material3.LinearProgressIndicator(
+                                progress = { upd.progress },
+                                color = AccentLavender
+                            )
+                            androidx.compose.material3.Text(
+                                text = "Downloading… ${(upd.progress * 100).toInt()}%"
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    val enabled = upd !is com.putyscale.app.data.update.AppUpdateState.Downloading
+                    val label = when (upd) {
+                        is com.putyscale.app.data.update.AppUpdateState.Downloading -> "Downloading…"
+                        is com.putyscale.app.data.update.AppUpdateState.ReadyToInstall -> "Install APK"
+                        else -> "Download & Install"
+                    }
+                    androidx.compose.material3.TextButton(
+                        enabled = enabled,
+                        onClick = actions::downloadAndInstallUpdate
+                    ) {
+                        androidx.compose.material3.Text(label, color = AccentLavender)
+                    }
+                },
+                dismissButton = {
+                    androidx.compose.material3.TextButton(onClick = actions::dismissUpdateDialog) {
+                        androidx.compose.material3.Text("Later", color = com.putyscale.app.ui.theme.TextSecondary)
+                    }
+                }
+            )
+        }
+    }
 }

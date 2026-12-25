@@ -322,6 +322,48 @@ fun SettingsScreen(
                 )
             }
         }
+
+        item(key = "updates_header") {
+            Text(
+                text = "App Updates",
+                style = MaterialTheme.typography.titleMedium,
+                color = TextPrimary,
+                modifier = Modifier.padding(top = 6.dp)
+            )
+        }
+
+        item(key = "updates_card") {
+            PutySectionCard {
+                Text(
+                    text = "PutyScale v${com.putyscale.app.BuildConfig.VERSION_NAME}",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = TextPrimary
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Checks GitHub Releases automatically for faster builds and fixes.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(50))
+                        .background(AccentLavenderSoft)
+                        .border(1.dp, AccentLavender.copy(alpha = 0.6f), RoundedCornerShape(50))
+                        .clickable { actions.checkForAppUpdate(manual = true) }
+                        .padding(vertical = 11.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Check for Updates",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = TextPrimary
+                    )
+                }
+            }
+        }
     }
 }
 

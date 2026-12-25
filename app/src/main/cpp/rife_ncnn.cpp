@@ -64,35 +64,41 @@ public:
         const float flowScaleX = (flow.w == w) ? 1.0f : (static_cast<float>(w) / static_cast<float>(flow.w));
         const float flowScaleY = (flow.h == h) ? 1.0f : (static_cast<float>(h) / static_cast<float>(flow.h));
 
-        for (int c = 0; c < channels; ++c) {
-            const float* src = image.channel(c);
-            float* dst = top.channel(c);
-            for (int y = 0; y < h; ++y) {
-                const int flowY = clampInt(static_cast<int>(y / flowScaleY), 0, flow.h - 1);
-                for (int x = 0; x < w; ++x) {
-                    const int flowX = clampInt(static_cast<int>(x / flowScaleX), 0, flow.w - 1);
-                    const int fIdx = flowY * flow.w + flowX;
-                    const float sx = clampFloat(static_cast<float>(x) + fxPtr[fIdx] * flowScaleX, 0.0f, maxX);
-                    const float sy = clampFloat(static_cast<float>(y) + fyPtr[fIdx] * flowScaleY, 0.0f, maxY);
+        parallelForRows(h, [&](int yStart, int yEnd) {
+            for (int c = 0; c < channels; ++c) {
+                const float* src = image.channel(c);
+                float* dst = top.channel(c);
+                for (int y = yStart; y < yEnd; ++y) {
+                    const int flowY = clampInt(static_cast<int>(y / flowScaleY), 0, flow.h - 1);
+                    for (int x = 0; x < w; ++x) {
+                        const int flowX = clampInt(static_cast<int>(x / flowScaleX), 0, flow.w - 1);
+                        const int fIdx = flowY * flow.w + flowX;
+                        const float rawFx = fxPtr[fIdx];
+                        const float rawFy = fyPtr[fIdx];
+                        const float safeFx = std::isfinite(rawFx) ? rawFx : 0.0f;
+                        const float safeFy = std::isfinite(rawFy) ? rawFy : 0.0f;
+                        const float sx = clampFloat(static_cast<float>(x) + safeFx * flowScaleX, 0.0f, maxX);
+                        const float sy = clampFloat(static_cast<float>(y) + safeFy * flowScaleY, 0.0f, maxY);
 
-                    const int x0 = static_cast<int>(std::floor(sx));
-                    const int y0 = static_cast<int>(std::floor(sy));
-                    const int x1 = std::min(w - 1, x0 + 1);
-                    const int y1 = std::min(h - 1, y0 + 1);
-                    const float ax = sx - static_cast<float>(x0);
-                    const float ay = sy - static_cast<float>(y0);
+                        const int x0 = static_cast<int>(std::floor(sx));
+                        const int y0 = static_cast<int>(std::floor(sy));
+                        const int x1 = std::min(w - 1, x0 + 1);
+                        const int y1 = std::min(h - 1, y0 + 1);
+                        const float ax = sx - static_cast<float>(x0);
+                        const float ay = sy - static_cast<float>(y0);
 
-                    const float v00 = src[y0 * w + x0];
-                    const float v10 = src[y0 * w + x1];
-                    const float v01 = src[y1 * w + x0];
-                    const float v11 = src[y1 * w + x1];
+                        const float v00 = src[y0 * w + x0];
+                        const float v10 = src[y0 * w + x1];
+                        const float v01 = src[y1 * w + x0];
+                        const float v11 = src[y1 * w + x1];
 
-                    const float topVal = v00 + (v10 - v00) * ax;
-                    const float botVal = v01 + (v11 - v01) * ax;
-                    dst[y * w + x] = topVal + (botVal - topVal) * ay;
+                        const float topVal = v00 + (v10 - v00) * ax;
+                        const float botVal = v01 + (v11 - v01) * ax;
+                        dst[y * w + x] = topVal + (botVal - topVal) * ay;
+                    }
                 }
             }
-        }
+        });
         return 0;
     }
 };
@@ -264,9 +270,10 @@ bool RifeEngine::loadModel(
     const int cpuCores = static_cast<int>(std::thread::hardware_concurrency());
     net_.opt.num_threads = clampInt(cpuCores > 0 ? cpuCores : 4, 1, 16);
     net_.opt.use_vulkan_compute = hasVkGpu;
-    net_.opt.use_fp16_packed = useFp16_;
-    net_.opt.use_fp16_storage = useFp16_;
-    net_.opt.use_fp16_arithmetic = useFp16_ && hasVkGpu;
+    const bool enableFp16 = useFp16_ && hasVkGpu;
+    net_.opt.use_fp16_packed = enableFp16;
+    net_.opt.use_fp16_storage = enableFp16;
+    net_.opt.use_fp16_arithmetic = enableFp16;
     net_.opt.use_packing_layout = true;
     net_.opt.use_winograd_convolution = true;
     net_.opt.use_sgemm_convolution = true;

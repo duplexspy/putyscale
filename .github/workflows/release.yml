@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Existing release tag to attach APK to (e.g. v1.0.0)'
+        description: 'Existing release tag to attach APK to (e.g. v1.3.0)'
         required: true
-        default: 'v1.0.0'
+        default: 'v1.3.0'
 
 permissions:
   contents: write
@@ -38,18 +38,31 @@ jobs:
           chmod +x scripts/fetch_ncnn_android.sh
           ./scripts/fetch_ncnn_android.sh
 
+      - name: Decode permanent signing keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/putyscale-signing.jks"
+            echo "KEYSTORE_FILE=$RUNNER_TEMP/putyscale-signing.jks" >> "$GITHUB_ENV"
+          fi
+
       - name: Make gradlew executable
         run: chmod +x gradlew
 
-      - name: Run unit tests & build debug APK
-        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
+      - name: Run unit tests & build consistently-signed release APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew testDebugUnitTest assembleRelease --no-daemon
 
       - name: Stage release APK
         id: stage_apk
         run: |
           TAG="${{ github.event.inputs.tag_name || github.ref_name }}"
           APK_NAME="PutyScale-${TAG}.apk"
-          cp app/build/outputs/apk/debug/app-debug.apk "$APK_NAME"
+          cp app/build/outputs/apk/release/app-release.apk "$APK_NAME"
           sha256sum "$APK_NAME"
           echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
           echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"

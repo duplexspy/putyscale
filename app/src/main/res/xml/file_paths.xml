@@ -3,4 +3,5 @@
     <files-path name="outputs" path="outputs/" />
     <files-path name="thumbnails" path="thumbnails/" />
     <cache-path name="cache_media" path="media/" />
+    <cache-path name="updates" path="updates/" />
 </paths>
