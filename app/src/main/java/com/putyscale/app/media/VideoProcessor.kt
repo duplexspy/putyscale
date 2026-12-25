@@ -1045,47 +1045,49 @@ class VideoProcessor(
         desiredW: Int,
         desiredH: Int
     ): Pair<Int, Int> {
-        var w = SpeedRampMath.makeEven(desiredW)
-        var h = SpeedRampMath.makeEven(desiredH)
-        if (videoCaps.isSizeSupported(w, h)) {
-            return w to h
+        // Align to at least 16px macroblock boundaries to avoid MediaTek/Qualcomm/Exynos stride glitches
+        // on widths like 810 (which becomes 800 -> 50 macroblocks cleanly).
+        val alignW = max(16, videoCaps.widthAlignment)
+        val alignH = max(16, videoCaps.heightAlignment)
+        val alignedW = ((desiredW.coerceAtLeast(alignW)) / alignW) * alignW
+        val alignedH = ((desiredH.coerceAtLeast(alignH)) / alignH) * alignH
+        if (videoCaps.isSizeSupported(alignedW, alignedH)) {
+            return alignedW to alignedH
         }
 
-        val maxDim = max(w, h)
+        val maxDim = max(alignedW, alignedH)
         val capMaxW = videoCaps.supportedWidths.upper
         val capMaxH = videoCaps.supportedHeights.upper
-        val widthScale = if (w > capMaxW) capMaxW.toFloat() / w.toFloat() else 1f
-        val heightScale = if (h > capMaxH) capMaxH.toFloat() / h.toFloat() else 1f
+        val widthScale = if (alignedW > capMaxW) capMaxW.toFloat() / alignedW.toFloat() else 1f
+        val heightScale = if (alignedH > capMaxH) capMaxH.toFloat() / alignedH.toFloat() else 1f
         var factor = min(widthScale, heightScale).coerceAtMost(1f)
 
-        val alignW = videoCaps.widthAlignment.coerceAtLeast(2)
-        val alignH = videoCaps.heightAlignment.coerceAtLeast(2)
-
         repeat(10) {
-            val candW = ((w * factor).toInt() / alignW) * alignW
-            val candH = ((h * factor).toInt() / alignH) * alignH
+            val candW = (((alignedW * factor).toInt()) / alignW) * alignW
+            val candH = (((alignedH * factor).toInt()) / alignH) * alignH
             if (candW >= alignW && candH >= alignH && videoCaps.isSizeSupported(candW, candH)) {
-                return SpeedRampMath.makeEven(candW) to SpeedRampMath.makeEven(candH)
+                return candW to candH
             }
             factor *= 0.85f
         }
 
         // Fallback cap if codec still refuses unusual aspect ratio.
         val fallbackScale = if (maxDim > 1920) 1920f / maxDim else 1f
-        w = SpeedRampMath.makeEven((desiredW * fallbackScale).roundToInt())
-        h = SpeedRampMath.makeEven((desiredH * fallbackScale).roundToInt())
-        return w to h
+        val w = (((desiredW * fallbackScale).roundToInt().coerceAtLeast(alignW)) / alignW) * alignW
+        val h = (((desiredH * fallbackScale).roundToInt().coerceAtLeast(alignH)) / alignH) * alignH
+        return SpeedRampMath.makeEven(w) to SpeedRampMath.makeEven(h)
     }
 
     @Suppress("DEPRECATION")
     private fun pickColorFormat(formats: IntArray): Int {
+        val qcomNv21 = 0x7FA30C00
         return when {
-            formats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible) ->
-                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
             formats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar) ->
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
             formats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar) ->
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar
+            formats.contains(qcomNv21) ->
+                qcomNv21
             else -> MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
         }
     }
@@ -1117,6 +1119,11 @@ class VideoProcessor(
         private val isSemiPlanarPreferred =
             encoderSpec.colorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
 
+        private var inputStride = encoderSpec.width
+        private var inputSliceHeight = encoderSpec.height
+        private var negotiatedFormatMode = 0 // 0=NV12, 1=NV21, 2=I420
+        private var lastMuxedVideoPtsUs = -1L
+
         val isAudioReady: Boolean
             get() = muxerStarted && audioTrackIndex >= 0
 
@@ -1138,19 +1145,65 @@ class VideoProcessor(
                     MediaFormat.KEY_BITRATE_MODE,
                     MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
                 )
+                // Match color_convert.cpp BT.601 limited-range matrix exactly so players decode true colors.
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT601_NTSC)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                }
             }
             try {
                 codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             } catch (e: Exception) {
+                // Retry cleanly without optional B-frame/color/high-fps keys if a legacy vendor encoder rejects them.
+                Log.w(TAG, "Encoder rejected extended params (${hintFps}fps); retrying safe defaults", e)
                 if (hintFps > 60f) {
-                    Log.w(TAG, "Encoder rejected ${hintFps}fps hint; retrying with 60fps hint", e)
                     format.setFloat(MediaFormat.KEY_FRAME_RATE, 60f)
-                    codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                } else {
-                    throw e
                 }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    format.removeKey(MediaFormat.KEY_MAX_B_FRAMES)
+                }
+                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             }
             codec.start()
+
+            // Read actual negotiated stride, sliceHeight, and colorFormat from MediaCodec inputFormat.
+            try {
+                val inFmt = codec.inputFormat
+                inputStride = if (inFmt.containsKey(MediaFormat.KEY_STRIDE)) {
+                    max(encoderSpec.width, inFmt.getInteger(MediaFormat.KEY_STRIDE))
+                } else {
+                    encoderSpec.width
+                }
+                inputSliceHeight = if (inFmt.containsKey(MediaFormat.KEY_SLICE_HEIGHT)) {
+                    max(encoderSpec.height, inFmt.getInteger(MediaFormat.KEY_SLICE_HEIGHT))
+                } else {
+                    encoderSpec.height
+                }
+                @Suppress("DEPRECATION")
+                val actualColor = if (inFmt.containsKey(MediaFormat.KEY_COLOR_FORMAT)) {
+                    inFmt.getInteger(MediaFormat.KEY_COLOR_FORMAT)
+                } else {
+                    encoderSpec.colorFormat
+                }
+                @Suppress("DEPRECATION")
+                negotiatedFormatMode = when (actualColor) {
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar -> 2 // I420
+                    0x7FA30C00 -> 1 // QCOM NV21
+                    else -> 0 // NV12 (default for SemiPlanar & modern Flexible encoders)
+                }
+                Log.i(
+                    TAG,
+                    "Encoder negotiated ${encoderSpec.width}x${encoderSpec.height} " +
+                        "stride=$inputStride sliceH=$inputSliceHeight color=$actualColor mode=$negotiatedFormatMode"
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Unable to read encoder inputFormat stride; using packed dims", e)
+                inputStride = encoderSpec.width
+                inputSliceHeight = encoderSpec.height
+                negotiatedFormatMode = if (isSemiPlanarPreferred) 0 else 2
+            }
         }
 
         fun encodeFrame(rgbaBuffer: ByteBuffer, width: Int, height: Int, ptsUs: Long) {
@@ -1166,26 +1219,45 @@ class VideoProcessor(
                 throw IllegalStateException("Video encoder input buffer timeout at ptsUs=$ptsUs")
             }
 
+            val stridedYBytes = inputStride * inputSliceHeight
+            val stridedUvBytes = ((inputStride + 1) shr 1) * ((inputSliceHeight + 1) shr 1) * 2
+            val stridedTotalBytes = stridedYBytes + stridedUvBytes
+
             val inputImage = try {
                 codec.getInputImage(inputIndex)
             } catch (_: Exception) {
                 null
             }
-            val yuvByteSize = width * height * 3 / 2
 
             if (inputImage != null) {
+                val imgPlaneStride = inputImage.planes[0].rowStride.coerceAtLeast(width)
+                val candidateBytes = max(stridedTotalBytes, imgPlaneStride * inputSliceHeight * 3 / 2)
+                val imgCap = inputImage.planes[0].buffer.capacity()
+                val imgTotalBytes = if (imgCap >= width * height * 3 / 2) {
+                    min(candidateBytes, imgCap)
+                } else {
+                    candidateBytes
+                }
                 try {
                     writeRgbaToYuvImage(rgbaBuffer, width, height, inputImage)
                 } finally {
                     inputImage.close()
                 }
-                codec.queueInputBuffer(inputIndex, 0, yuvByteSize, ptsUs, 0)
+                codec.queueInputBuffer(inputIndex, 0, imgTotalBytes, ptsUs, 0)
             } else {
                 val inputBuf = codec.getInputBuffer(inputIndex)
                     ?: throw IllegalStateException("Encoder returned null input buffer")
                 inputBuf.clear()
-                writeRgbaToYuvBuffer(rgbaBuffer, width, height, inputBuf, isSemiPlanarPreferred)
-                codec.queueInputBuffer(inputIndex, 0, min(yuvByteSize, inputBuf.capacity()), ptsUs, 0)
+                writeRgbaToYuvBufferStrided(
+                    rgba = rgbaBuffer,
+                    width = width,
+                    height = height,
+                    destYuv = inputBuf,
+                    stride = inputStride,
+                    sliceHeight = inputSliceHeight,
+                    formatMode = negotiatedFormatMode
+                )
+                codec.queueInputBuffer(inputIndex, 0, min(stridedTotalBytes, inputBuf.capacity()), ptsUs, 0)
             }
 
             drain(endOfStream = false)
@@ -1257,6 +1329,11 @@ class VideoProcessor(
                             bufferInfo.size = 0
                         }
                         if (bufferInfo.size > 0 && outBuf != null && muxerStarted) {
+                            // Enforce strictly non-decreasing PTS so gallery decoders never glitch on frame reorder.
+                            if (bufferInfo.presentationTimeUs <= lastMuxedVideoPtsUs) {
+                                bufferInfo.presentationTimeUs = lastMuxedVideoPtsUs + 1L
+                            }
+                            lastMuxedVideoPtsUs = bufferInfo.presentationTimeUs
                             outBuf.position(bufferInfo.offset)
                             outBuf.limit(bufferInfo.offset + bufferInfo.size)
                             muxer.writeSampleData(videoTrackIndex, outBuf, bufferInfo)
@@ -1949,7 +2026,7 @@ class VideoProcessor(
         outW: Int,
         outH: Int
     ) {
-        kotlinUpscaleRgba(inRgba, outRgba, inW, inH, outW, outH, denoiseLevel = 2)
+        kotlinUpscaleRgba(inRgba, outRgba, inW, inH, outW, outH, denoiseLevel = 0)
     }
 
     /** Kotlin frame blending fallback when native RIFE is unavailable. */
@@ -2021,11 +2098,8 @@ private fun yuvImageToRgba(image: Image, destRgba: ByteBuffer, targetW: Int, tar
     val vRowStride = vPlane.rowStride
     val vPixStride = vPlane.pixelStride
 
-    // Fast path: multi-threaded C++ conversion (20-100x faster than per-pixel Kotlin loops)
+    // Fast path: multi-threaded C++ conversion (preserves non-zero plane buffer positions via slice).
     destRgba.clear()
-    yBuf.rewind()
-    uBuf.rewind()
-    vBuf.rewind()
     if (NativeEngine.yuvPlanesToRgba(
             yBuf, yRowStride, yPixStride,
             uBuf, uRowStride, uPixStride,
@@ -2039,6 +2113,9 @@ private fun yuvImageToRgba(image: Image, destRgba: ByteBuffer, targetW: Int, tar
         return
     }
 
+    val ySlice = if (yBuf.position() > 0) yBuf.slice() else yBuf
+    val uSlice = if (uBuf.position() > 0) uBuf.slice() else uBuf
+    val vSlice = if (vBuf.position() > 0) vBuf.slice() else vBuf
     val limitW = min(targetW, imgW)
     val limitH = min(targetH, imgH)
 
@@ -2053,9 +2130,9 @@ private fun yuvImageToRgba(image: Image, destRgba: ByteBuffer, targetW: Int, tar
             val srcX = crop.left + min(col, limitW - 1).coerceAtLeast(0)
             val uvCol = srcX shr 1
 
-            val yVal = (yBuf.get(yRowOffset + srcX * yPixStride).toInt() and 0xFF)
-            val uVal = (uBuf.get(uRowOffset + uvCol * uPixStride).toInt() and 0xFF) - 128
-            val vVal = (vBuf.get(vRowOffset + uvCol * vPixStride).toInt() and 0xFF) - 128
+            val yVal = (ySlice.get(yRowOffset + srcX * yPixStride).toInt() and 0xFF)
+            val uVal = (uSlice.get(uRowOffset + uvCol * uPixStride).toInt() and 0xFF) - 128
+            val vVal = (vSlice.get(vRowOffset + uvCol * vPixStride).toInt() and 0xFF) - 128
 
             // BT.601 studio-swing-tolerant YUV -> RGB
             val c = (yVal - 16).coerceAtLeast(0)
@@ -2090,9 +2167,6 @@ private fun writeRgbaToYuvImage(rgba: ByteBuffer, width: Int, height: Int, image
     val vPixStride = vPlane.pixelStride
 
     // Fast path: multi-threaded C++ conversion directly into MediaCodec input Image planes
-    yBuf.rewind()
-    uBuf.rewind()
-    vBuf.rewind()
     if (NativeEngine.rgbaToYuvPlanes(
             rgba, width, height,
             yBuf, yRowStride, yPixStride,
@@ -2102,6 +2176,10 @@ private fun writeRgbaToYuvImage(rgba: ByteBuffer, width: Int, height: Int, image
     ) {
         return
     }
+
+    val ySlice = if (yBuf.position() > 0) yBuf.slice() else yBuf
+    val uSlice = if (uBuf.position() > 0) uBuf.slice() else uBuf
+    val vSlice = if (vBuf.position() > 0) vBuf.slice() else vBuf
 
     for (row in 0 until height) {
         val yRowOffset = row * yRowStride
@@ -2114,66 +2192,88 @@ private fun writeRgbaToYuvImage(rgba: ByteBuffer, width: Int, height: Int, image
             val g = rgba.get(px + 1).toInt() and 0xFF
             val b = rgba.get(px + 2).toInt() and 0xFF
 
-            val y = (((66 * r + 129 * g + 25 * b + 128) shr 8) + 16).coerceIn(0, 255)
-            yBuf.put(yRowOffset + col * yPixStride, y.toByte())
+            val y = (((66 * r + 129 * g + 25 * b + 128) shr 8) + 16).coerceIn(16, 235)
+            ySlice.put(yRowOffset + col * yPixStride, y.toByte())
 
             if ((row and 1) == 0 && (col and 1) == 0) {
-                val u = (((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128).coerceIn(0, 255)
-                val v = (((112 * r - 94 * g - 18 * b + 128) shr 8) + 128).coerceIn(0, 255)
+                val u = (((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128).coerceIn(16, 240)
+                val v = (((112 * r - 94 * g - 18 * b + 128) shr 8) + 128).coerceIn(16, 240)
                 val uvCol = col shr 1
-                uBuf.put(uvRowOffsetU + uvCol * uPixStride, u.toByte())
-                vBuf.put(uvRowOffsetV + uvCol * vPixStride, v.toByte())
+                uSlice.put(uvRowOffsetU + uvCol * uPixStride, u.toByte())
+                vSlice.put(uvRowOffsetV + uvCol * vPixStride, v.toByte())
             }
         }
     }
 }
 
-private fun writeRgbaToYuvBuffer(
+private fun writeRgbaToYuvBufferStrided(
     rgba: ByteBuffer,
     width: Int,
     height: Int,
     destYuv: ByteBuffer,
-    semiPlanar: Boolean
+    stride: Int,
+    sliceHeight: Int,
+    formatMode: Int
 ) {
     rgba.rewind()
-    val frameSize = width * height
-    if (NativeEngine.rgbaToYuvBuffer(rgba, width, height, destYuv, if (semiPlanar) 0 else 2)) {
+    val effStride = max(stride, width)
+    val effSliceH = max(sliceHeight, height)
+    val yPlaneBytes = effStride * effSliceH
+    val uvTotalBytes = ((effStride + 1) shr 1) * ((effSliceH + 1) shr 1) * 2
+    val totalBytes = min(destYuv.capacity(), yPlaneBytes + uvTotalBytes)
+
+    if (NativeEngine.rgbaToYuvStrided(rgba, width, height, destYuv, effStride, effSliceH, formatMode)) {
         destYuv.position(0)
-        destYuv.limit(min(destYuv.capacity(), frameSize * 3 / 2))
+        destYuv.limit(totalBytes)
         return
     }
-    val uvPlaneSize = frameSize / 4
-    var yPos = 0
-    var uPos = frameSize
-    var vPos = frameSize + uvPlaneSize
+
+    // Kotlin strided fallback (mirrors C++ rgbaToYuvStrided for NV12 / NV21 / I420).
+    val uvStride = (effStride + 1) shr 1
+    val uvSliceH = (effSliceH + 1) shr 1
+    val uPlaneBytes = uvStride * uvSliceH
 
     for (row in 0 until height) {
+        val yRowOff = row * effStride
         for (col in 0 until width) {
             val px = (row * width + col) * 4
             val r = rgba.get(px).toInt() and 0xFF
             val g = rgba.get(px + 1).toInt() and 0xFF
             val b = rgba.get(px + 2).toInt() and 0xFF
-
-            val y = (((66 * r + 129 * g + 25 * b + 128) shr 8) + 16).coerceIn(0, 255)
-            if (yPos < destYuv.capacity()) {
-                destYuv.put(yPos++, y.toByte())
+            val y = (((66 * r + 129 * g + 25 * b + 128) shr 8) + 16).coerceIn(16, 235)
+            if (yRowOff + col < destYuv.capacity()) {
+                destYuv.put(yRowOff + col, y.toByte())
             }
-
             if ((row and 1) == 0 && (col and 1) == 0) {
-                val u = (((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128).coerceIn(0, 255)
-                val v = (((112 * r - 94 * g - 18 * b + 128) shr 8) + 128).coerceIn(0, 255)
-                if (semiPlanar) {
-                    if (uPos + 1 < destYuv.capacity()) {
-                        destYuv.put(uPos++, u.toByte())
-                        destYuv.put(uPos++, v.toByte())
+                val u = (((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128).coerceIn(16, 240)
+                val v = (((112 * r - 94 * g - 18 * b + 128) shr 8) + 128).coerceIn(16, 240)
+                val uvRow = row shr 1
+                val uvCol = col shr 1
+                when (formatMode) {
+                    0 -> { // NV12
+                        val idx = yPlaneBytes + uvRow * effStride + uvCol * 2
+                        if (idx + 1 < destYuv.capacity()) {
+                            destYuv.put(idx, u.toByte())
+                            destYuv.put(idx + 1, v.toByte())
+                        }
                     }
-                } else {
-                    if (uPos < destYuv.capacity()) destYuv.put(uPos++, u.toByte())
-                    if (vPos < destYuv.capacity()) destYuv.put(vPos++, v.toByte())
+                    1 -> { // NV21
+                        val idx = yPlaneBytes + uvRow * effStride + uvCol * 2
+                        if (idx + 1 < destYuv.capacity()) {
+                            destYuv.put(idx, v.toByte())
+                            destYuv.put(idx + 1, u.toByte())
+                        }
+                    }
+                    else -> { // I420
+                        val uIdx = yPlaneBytes + uvRow * uvStride + uvCol
+                        val vIdx = yPlaneBytes + uPlaneBytes + uvRow * uvStride + uvCol
+                        if (uIdx < destYuv.capacity()) destYuv.put(uIdx, u.toByte())
+                        if (vIdx < destYuv.capacity()) destYuv.put(vIdx, v.toByte())
+                    }
                 }
             }
         }
     }
     destYuv.position(0)
-    destYuv.limit(min(destYuv.capacity(), frameSize * 3 / 2))
+    destYuv.limit(totalBytes)
 }

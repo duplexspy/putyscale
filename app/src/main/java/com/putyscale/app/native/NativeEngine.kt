@@ -127,6 +127,12 @@ object NativeEngine {
         destYuv: ByteBuffer, formatMode: Int
     ): Boolean
 
+    /** Fast multi-threaded native RGBA_8888 -> strided YUV420 (0=NV12, 1=NV21, 2=I420) matching encoder stride/sliceHeight. */
+    private external fun nativeRgbaToYuvStrided(
+        rgbaBuf: ByteBuffer, width: Int, height: Int,
+        destYuv: ByteBuffer, stride: Int, sliceHeight: Int, formatMode: Int
+    ): Boolean
+
     // -------------------------------------------------------------------------
     // Safe Kotlin wrappers
     // -------------------------------------------------------------------------
@@ -284,11 +290,14 @@ object NativeEngine {
         if (!isLibraryLoaded || !yBuf.isDirect || !uBuf.isDirect || !vBuf.isDirect || !destRgba.isDirect) {
             return false
         }
+        val ySlice = if (yBuf.position() > 0) yBuf.slice() else yBuf
+        val uSlice = if (uBuf.position() > 0) uBuf.slice() else uBuf
+        val vSlice = if (vBuf.position() > 0) vBuf.slice() else vBuf
         return try {
             nativeYuvPlanesToRgba(
-                yBuf, yRowStride, yPixelStride,
-                uBuf, uRowStride, uPixelStride,
-                vBuf, vRowStride, vPixelStride,
+                ySlice, yRowStride, yPixelStride,
+                uSlice, uRowStride, uPixelStride,
+                vSlice, vRowStride, vPixelStride,
                 cropLeft, cropTop, cropW, cropH,
                 destRgba, targetW, targetH
             )
@@ -307,12 +316,15 @@ object NativeEngine {
         if (!isLibraryLoaded || !rgbaBuf.isDirect || !yBuf.isDirect || !uBuf.isDirect || !vBuf.isDirect) {
             return false
         }
+        val ySlice = if (yBuf.position() > 0) yBuf.slice() else yBuf
+        val uSlice = if (uBuf.position() > 0) uBuf.slice() else uBuf
+        val vSlice = if (vBuf.position() > 0) vBuf.slice() else vBuf
         return try {
             nativeRgbaToYuvPlanes(
                 rgbaBuf, width, height,
-                yBuf, yRowStride, yPixelStride,
-                uBuf, uRowStride, uPixelStride,
-                vBuf, vRowStride, vPixelStride
+                ySlice, yRowStride, yPixelStride,
+                uSlice, uRowStride, uPixelStride,
+                vSlice, vRowStride, vPixelStride
             )
         } catch (t: Throwable) {
             Log.w(TAG, "nativeRgbaToYuvPlanes failed", t)
@@ -332,6 +344,22 @@ object NativeEngine {
             nativeRgbaToYuvBuffer(rgbaBuf, width, height, destYuv, formatMode)
         } catch (t: Throwable) {
             Log.w(TAG, "nativeRgbaToYuvBuffer failed", t)
+            false
+        }
+    }
+
+    /** formatMode: 0=NV12, 1=NV21, 2=I420; aligns rows and UV plane offset to encoder stride & sliceHeight. */
+    fun rgbaToYuvStrided(
+        rgbaBuf: ByteBuffer, width: Int, height: Int,
+        destYuv: ByteBuffer, stride: Int, sliceHeight: Int, formatMode: Int
+    ): Boolean {
+        if (!isLibraryLoaded || !rgbaBuf.isDirect || !destYuv.isDirect) {
+            return false
+        }
+        return try {
+            nativeRgbaToYuvStrided(rgbaBuf, width, height, destYuv, stride, sliceHeight, formatMode)
+        } catch (t: Throwable) {
+            Log.w(TAG, "nativeRgbaToYuvStrided failed", t)
             false
         }
     }

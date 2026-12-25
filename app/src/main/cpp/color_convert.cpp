@@ -2,6 +2,7 @@
 #include "engine_common.h"
 
 #include <algorithm>
+#include <cstring>
 
 namespace putyscale {
 
@@ -32,8 +33,10 @@ bool yuvPlanesToRgba(
 
     const int limitW = std::min(targetW, cropW);
     const int limitH = std::min(targetH, cropH);
+    const int maxUvCol = std::max(0, (cropW - 1) >> 1);
     const bool fastTight = (cropLeft == 0 && cropTop == 0 && yPixelStride == 1 &&
-                            uPixelStride == 2 && vPixelStride == 2 && limitW == targetW);
+                            uPixelStride == 2 && vPixelStride == 2 &&
+                            limitW == targetW && (targetW & 1) == 0);
 
     parallelForRows(targetH, [&](int yStart, int yEnd) {
         for (int row = yStart; row < yEnd; ++row) {
@@ -63,7 +66,7 @@ bool yuvPlanesToRgba(
             } else {
                 for (int col = 0; col < targetW; ++col) {
                     const int srcX = cropLeft + std::min(col, limitW - 1);
-                    const int uvCol = srcX >> 1;
+                    const int uvCol = std::min(maxUvCol, srcX >> 1);
                     const int yVal = std::max(0, static_cast<int>(yRow[srcX * yPixelStride]) - 16);
                     const int uVal = static_cast<int>(uRow[uvCol * uPixelStride]) - 128;
                     const int vVal = static_cast<int>(vRow[uvCol * vPixelStride]) - 128;
@@ -124,7 +127,7 @@ bool rgbaToYuvPlanes(
                 const uint8_t* p10 = r1 + col * 4;
                 const uint8_t* p11 = r1 + col1 * 4;
 
-                // Y for 2x2 block
+                // Y for 2x2 block (BT.601 limited range)
                 y0[col * yPixelStride] = static_cast<uint8_t>(clampInt(((66 * p00[0] + 129 * p00[1] + 25 * p00[2] + 128) >> 8) + 16, 16, 235));
                 if (col + 1 < width) {
                     y0[col1 * yPixelStride] = static_cast<uint8_t>(clampInt(((66 * p01[0] + 129 * p01[1] + 25 * p01[2] + 128) >> 8) + 16, 16, 235));
@@ -149,6 +152,62 @@ bool rgbaToYuvPlanes(
     return true;
 }
 
+bool rgbaToYuvStrided(
+    const uint8_t* rgba,
+    int width,
+    int height,
+    uint8_t* destYuv,
+    int stride,
+    int sliceHeight,
+    int formatMode
+) {
+    if (!rgba || !destYuv || width <= 0 || height <= 0) {
+        return false;
+    }
+    const int effStride = std::max(stride, width);
+    const int effSliceH = std::max(sliceHeight, height);
+    const size_t yPlaneBytes = static_cast<size_t>(effStride) * static_cast<size_t>(effSliceH);
+
+    // Pad unused Y stride/slice rows with black (16) and chroma padding with neutral (128)
+    // so hardware encoders never sample stale garbage memory beyond width/height.
+    if (effStride > width || effSliceH > height) {
+        std::memset(destYuv, 16, yPlaneBytes);
+        const size_t uvTotalBytes = static_cast<size_t>((effStride + 1) >> 1) *
+                                    static_cast<size_t>((effSliceH + 1) >> 1) * 2;
+        std::memset(destYuv + yPlaneBytes, 128, uvTotalBytes);
+    }
+
+    uint8_t* yPlane = destYuv;
+    if (formatMode == 0) {
+        // NV12: interleaved U, V
+        return rgbaToYuvPlanes(
+            rgba, width, height,
+            yPlane, effStride, 1,
+            destYuv + yPlaneBytes, effStride, 2,
+            destYuv + yPlaneBytes + 1, effStride, 2
+        );
+    } else if (formatMode == 1) {
+        // NV21: interleaved V, U
+        return rgbaToYuvPlanes(
+            rgba, width, height,
+            yPlane, effStride, 1,
+            destYuv + yPlaneBytes + 1, effStride, 2,
+            destYuv + yPlaneBytes, effStride, 2
+        );
+    } else {
+        // I420: planar U then V
+        const int uvStride = (effStride + 1) >> 1;
+        const int uvSliceH = (effSliceH + 1) >> 1;
+        const size_t uPlaneBytes = static_cast<size_t>(uvStride) * static_cast<size_t>(uvSliceH);
+        return rgbaToYuvPlanes(
+            rgba, width, height,
+            yPlane, effStride, 1,
+            destYuv + yPlaneBytes, uvStride, 1,
+            destYuv + yPlaneBytes + uPlaneBytes, uvStride, 1
+        );
+    }
+}
+
 bool rgbaToYuvBuffer(
     const uint8_t* rgba,
     int width,
@@ -156,38 +215,7 @@ bool rgbaToYuvBuffer(
     uint8_t* destYuv,
     int formatMode
 ) {
-    if (!rgba || !destYuv || width <= 0 || height <= 0) {
-        return false;
-    }
-    const size_t frameSize = static_cast<size_t>(width) * static_cast<size_t>(height);
-    uint8_t* yPlane = destYuv;
-    if (formatMode == 0) {
-        // NV12: interleaved U, V
-        return rgbaToYuvPlanes(
-            rgba, width, height,
-            yPlane, width, 1,
-            destYuv + frameSize, width, 2,
-            destYuv + frameSize + 1, width, 2
-        );
-    } else if (formatMode == 1) {
-        // NV21: interleaved V, U
-        return rgbaToYuvPlanes(
-            rgba, width, height,
-            yPlane, width, 1,
-            destYuv + frameSize + 1, width, 2,
-            destYuv + frameSize, width, 2
-        );
-    } else {
-        // I420: planar U then V
-        const size_t uvSize = (static_cast<size_t>((width + 1) >> 1)) * (static_cast<size_t>((height + 1) >> 1));
-        const int uvStride = (width + 1) >> 1;
-        return rgbaToYuvPlanes(
-            rgba, width, height,
-            yPlane, width, 1,
-            destYuv + frameSize, uvStride, 1,
-            destYuv + frameSize + uvSize, uvStride, 1
-        );
-    }
+    return rgbaToYuvStrided(rgba, width, height, destYuv, width, height, formatMode);
 }
 
 }  // namespace putyscale

@@ -43,9 +43,21 @@ bool rgbaToYuvPlanes(
 );
 
 /**
- * Converts tightly packed RGBA_8888 to packed YUV420 buffer.
+ * Converts tightly packed RGBA_8888 to strided YUV420 buffer matching MediaCodec's
+ * negotiated KEY_STRIDE and KEY_SLICE_HEIGHT (pads unused stride bytes cleanly).
+ *
  * formatMode: 0 = NV12 (UV interleaved), 1 = NV21 (VU interleaved), 2 = I420 (planar U then V).
  */
+bool rgbaToYuvStrided(
+    const uint8_t* rgba,
+    int width,
+    int height,
+    uint8_t* destYuv,
+    int stride,
+    int sliceHeight,
+    int formatMode
+);
+
 bool rgbaToYuvBuffer(
     const uint8_t* rgba,
     int width,

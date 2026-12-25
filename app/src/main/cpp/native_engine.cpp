@@ -413,4 +413,32 @@ Java_com_putyscale_app_native_NativeEngine_nativeRgbaToYuvBuffer(
     ) ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT jboolean JNICALL
+Java_com_putyscale_app_native_NativeEngine_nativeRgbaToYuvStrided(
+    JNIEnv* env,
+    jobject /* thiz */,
+    jobject rgbaBuf, jint width, jint height,
+    jobject destYuv, jint stride, jint sliceHeight, jint formatMode
+) {
+    const int w = static_cast<int>(width);
+    const int h = static_cast<int>(height);
+    const int s = std::max(w, static_cast<int>(stride));
+    const int sh = std::max(h, static_cast<int>(sliceHeight));
+    size_t inBytes = 0;
+    if (!computeRgbaBufferBytes(w, h, inBytes)) {
+        return JNI_FALSE;
+    }
+    const size_t yBytes = static_cast<size_t>(s) * static_cast<size_t>(sh);
+    const size_t uvBytes = static_cast<size_t>((s + 1) >> 1) * static_cast<size_t>((sh + 1) >> 1) * 2;
+    const size_t yuvBytes = yBytes + uvBytes;
+    const auto* rgbaPtr = getValidatedDirectBuffer(env, rgbaBuf, inBytes);
+    auto* yuvPtr = getValidatedDirectBuffer(env, destYuv, yuvBytes);
+    if (!rgbaPtr || !yuvPtr) {
+        return JNI_FALSE;
+    }
+    return putyscale::rgbaToYuvStrided(
+        rgbaPtr, w, h, yuvPtr, s, sh, static_cast<int>(formatMode)
+    ) ? JNI_TRUE : JNI_FALSE;
+}
+
 }  // extern "C"
