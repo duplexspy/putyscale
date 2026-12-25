@@ -17,3 +17,4 @@ app/src/main/cpp/third_party/
 
 # Release APK artifacts (uploaded via GitHub Releases)
 *.apk
+.kotlin/
