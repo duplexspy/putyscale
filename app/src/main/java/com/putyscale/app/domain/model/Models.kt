@@ -225,6 +225,25 @@ data class TwixtorConfig(
     val slowMoAudioMode: SlowMoAudioMode = SlowMoAudioMode.MUTE
 )
 
+enum class ParallelFramesOption(val count: Int, val label: String) {
+    AUTO(0, "Auto"),
+    X1(1, "1×"),
+    X2(2, "2×"),
+    X4(4, "4×"),
+    MAX(-1, "Max");
+
+    fun resolve(availableCores: Int = Runtime.getRuntime().availableProcessors()): Int {
+        val cores = availableCores.coerceAtLeast(1)
+        return when (this) {
+            AUTO -> (cores / 2).coerceIn(2, 6)
+            X1 -> 1
+            X2 -> 2
+            X4 -> 4
+            MAX -> cores.coerceIn(2, 8)
+        }
+    }
+}
+
 data class EngineSettings(
     val fp16Enabled: Boolean = true,
     val uhdMode: UhdMode = UhdMode.AUTO,
@@ -232,7 +251,8 @@ data class EngineSettings(
     val outputCodec: OutputCodec = OutputCodec.H264,
     val bitratePreset: BitratePreset = BitratePreset.HIGH,
     val thermalGuardEnabled: Boolean = true,
-    val slowMoAudioMode: SlowMoAudioMode = SlowMoAudioMode.MUTE
+    val slowMoAudioMode: SlowMoAudioMode = SlowMoAudioMode.MUTE,
+    val parallelFrames: ParallelFramesOption = ParallelFramesOption.AUTO
 )
 
 data class ProcessingJobRequest(

@@ -62,7 +62,8 @@ void bilateralDenoiseRgba(
     };
 
     const size_t stride = static_cast<size_t>(width) * 4;
-    for (int y = 0; y < height; ++y) {
+    parallelForRows(height, [&](int yStart, int yEnd) {
+    for (int y = yStart; y < yEnd; ++y) {
         for (int x = 0; x < width; ++x) {
             const size_t cIdx = static_cast<size_t>(y) * stride + static_cast<size_t>(x) * 4;
             const float cr = static_cast<float>(src[cIdx]);
@@ -109,6 +110,7 @@ void bilateralDenoiseRgba(
             dst[cIdx + 3] = ca;
         }
     }
+    });
 }
 
 // AMD FSR 1.0 EASU-inspired directional 2x (or arbitrary scale) anisotropic edge-aware upscale.
@@ -284,7 +286,8 @@ void rcasAndLinePushRgba(
     const size_t stride = static_cast<size_t>(width) * 4;
     const float peak = -1.0f / std::max(4.0f, 8.0f - 3.0f * clampFloat(sharpness, 0.0f, 1.0f));
 
-    for (int y = 0; y < height; ++y) {
+    parallelForRows(height, [&](int yStart, int yEnd) {
+    for (int y = yStart; y < yEnd; ++y) {
         const int yUp = std::max(0, y - 1);
         const int yDn = std::min(height - 1, y + 1);
         const uint8_t* rowC = src + static_cast<size_t>(y) * stride;
@@ -364,6 +367,7 @@ void rcasAndLinePushRgba(
             dstPx[3] = pE[3];
         }
     }
+    });
 }
 
 #if PUTYSCALE_HAS_NCNN
@@ -484,7 +488,8 @@ bool UpscalerEngine::loadModel(
     }
 
     const bool hasVkGpu = useVulkan_ && (ncnn::get_gpu_count() > 0);
-    net_.opt.num_threads = 4;
+    const int cpuCores = static_cast<int>(std::thread::hardware_concurrency());
+    net_.opt.num_threads = clampInt(cpuCores > 0 ? cpuCores : 4, 1, 16);
     net_.opt.use_vulkan_compute = hasVkGpu;
     net_.opt.use_fp16_packed = useFp16_;
     net_.opt.use_fp16_storage = useFp16_;

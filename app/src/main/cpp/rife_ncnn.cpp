@@ -261,7 +261,8 @@ bool RifeEngine::loadModel(
     }
 
     const bool hasVkGpu = useVulkan_ && (ncnn::get_gpu_count() > 0);
-    net_.opt.num_threads = 4;
+    const int cpuCores = static_cast<int>(std::thread::hardware_concurrency());
+    net_.opt.num_threads = clampInt(cpuCores > 0 ? cpuCores : 4, 1, 16);
     net_.opt.use_vulkan_compute = hasVkGpu;
     net_.opt.use_fp16_packed = useFp16_;
     net_.opt.use_fp16_storage = useFp16_;

@@ -53,6 +53,7 @@ import com.putyscale.app.domain.model.ModelCategory
 import com.putyscale.app.domain.model.ModelInstallStatus
 import com.putyscale.app.domain.model.ModelSpec
 import com.putyscale.app.domain.model.OutputCodec
+import com.putyscale.app.domain.model.ParallelFramesOption
 import com.putyscale.app.domain.model.PutyScaleActions
 import com.putyscale.app.domain.model.SettingsUiState
 import com.putyscale.app.domain.model.SlowMoAudioMode
@@ -243,6 +244,20 @@ fun SettingsScreen(
                     labelProvider = { it.label },
                     onSelect = { mode ->
                         actions.updateEngineSettings { it.copy(uhdMode = mode) }
+                    }
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+                val resolvedFrames = engine.parallelFrames.resolve()
+                val cpuCores = Runtime.getRuntime().availableProcessors()
+                SettingsControlLabel("Simultaneous Frames (${resolvedFrames} at once · ${cpuCores} cores)")
+                Spacer(modifier = Modifier.height(6.dp))
+                SegmentedPillSelector(
+                    options = ParallelFramesOption.entries,
+                    selectedOption = engine.parallelFrames,
+                    labelProvider = { it.label },
+                    onSelect = { opt ->
+                        actions.updateEngineSettings { it.copy(parallelFrames = opt) }
                     }
                 )
 

@@ -10,6 +10,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.putyscale.app.domain.model.BitratePreset
 import com.putyscale.app.domain.model.EngineSettings
 import com.putyscale.app.domain.model.OutputCodec
+import com.putyscale.app.domain.model.ParallelFramesOption
 import com.putyscale.app.domain.model.SlowMoAudioMode
 import com.putyscale.app.domain.model.TileSizeOption
 import com.putyscale.app.domain.model.UhdMode
@@ -29,6 +30,7 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
         val BITRATE_PRESET = stringPreferencesKey("bitrate_preset")
         val THERMAL_GUARD = booleanPreferencesKey("thermal_guard")
         val SLOW_MO_AUDIO = stringPreferencesKey("slow_mo_audio")
+        val PARALLEL_FRAMES = stringPreferencesKey("parallel_frames")
     }
 
     override val engineSettings: Flow<EngineSettings> = context.putyScaleDataStore.data.map { prefs ->
@@ -39,7 +41,8 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
             outputCodec = enumOrDefault(prefs[Keys.OUTPUT_CODEC], OutputCodec.H264),
             bitratePreset = enumOrDefault(prefs[Keys.BITRATE_PRESET], BitratePreset.HIGH),
             thermalGuardEnabled = prefs[Keys.THERMAL_GUARD] ?: true,
-            slowMoAudioMode = enumOrDefault(prefs[Keys.SLOW_MO_AUDIO], SlowMoAudioMode.MUTE)
+            slowMoAudioMode = enumOrDefault(prefs[Keys.SLOW_MO_AUDIO], SlowMoAudioMode.MUTE),
+            parallelFrames = enumOrDefault(prefs[Keys.PARALLEL_FRAMES], ParallelFramesOption.AUTO)
         )
     }
 
@@ -52,7 +55,8 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
                 outputCodec = enumOrDefault(prefs[Keys.OUTPUT_CODEC], OutputCodec.H264),
                 bitratePreset = enumOrDefault(prefs[Keys.BITRATE_PRESET], BitratePreset.HIGH),
                 thermalGuardEnabled = prefs[Keys.THERMAL_GUARD] ?: true,
-                slowMoAudioMode = enumOrDefault(prefs[Keys.SLOW_MO_AUDIO], SlowMoAudioMode.MUTE)
+                slowMoAudioMode = enumOrDefault(prefs[Keys.SLOW_MO_AUDIO], SlowMoAudioMode.MUTE),
+                parallelFrames = enumOrDefault(prefs[Keys.PARALLEL_FRAMES], ParallelFramesOption.AUTO)
             )
             val next = transform(current)
             prefs[Keys.FP16_ENABLED] = next.fp16Enabled
@@ -62,6 +66,7 @@ class DataStoreSettingsRepository(private val context: Context) : SettingsReposi
             prefs[Keys.BITRATE_PRESET] = next.bitratePreset.name
             prefs[Keys.THERMAL_GUARD] = next.thermalGuardEnabled
             prefs[Keys.SLOW_MO_AUDIO] = next.slowMoAudioMode.name
+            prefs[Keys.PARALLEL_FRAMES] = next.parallelFrames.name
         }
     }
 

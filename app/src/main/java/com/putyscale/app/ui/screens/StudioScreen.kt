@@ -276,7 +276,7 @@ fun StudioScreen(
 
         // Sticky Export CTA anchored cleanly above floating bottom nav
         AnimatedVisibility(
-            visible = hasMedia,
+            visible = hasMedia && !state.activeProgress.isActive,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
@@ -288,6 +288,76 @@ fun StudioScreen(
                 isBusy = state.activeProgress.isActive,
                 onStart = actions::startProcessing
             )
+        }
+
+        // Lock all Studio controls while processing is active so nothing interferes with throughput
+        if (state.activeProgress.isActive) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(BgDeepPlum.copy(alpha = 0.86f))
+                    .clickable(
+                        interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                PutySectionCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp)
+                ) {
+                    Text(
+                        text = "Processing Locked",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = TextPrimary
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "All Studio controls are locked to give maximum CPU & GPU power to your render.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(50))
+                                .background(AccentLavender)
+                                .clickable { actions.selectTab(AppTab.CLIPS) }
+                                .padding(vertical = 12.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "View Progress",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = OnDarkPill
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(50))
+                                .background(SurfaceDarkPill)
+                                .border(1.dp, SurfacePlumBorder, RoundedCornerShape(50))
+                                .clickable { actions.cancelJob() }
+                                .padding(vertical = 12.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Cancel",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = AccentPink
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

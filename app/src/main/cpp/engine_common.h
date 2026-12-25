@@ -83,8 +83,8 @@ template <typename Fn>
 inline void parallelForRows(int rows, Fn&& fn) {
     if (rows <= 0) return;
     const int hwThreads = static_cast<int>(std::thread::hardware_concurrency());
-    const int numThreads = clampInt(hwThreads > 0 ? hwThreads : 4, 1, 6);
-    if (rows < 64 || numThreads <= 1) {
+    const int numThreads = clampInt(hwThreads > 0 ? hwThreads : 4, 1, 16);
+    if (rows < 32 || numThreads <= 1) {
         fn(0, rows);
         return;
     }
