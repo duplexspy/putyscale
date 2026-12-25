@@ -1,0 +1,150 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : enable
+
+// PutyScale — Anime4K Edge-Directed + AMD FSR 1.0 (EASU) Vulkan Compute Shader
+// Compile with: glslc -O anime4k_fsr.comp -o anime4k_fsr.comp.spv
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0, rgba8) readonly uniform image2D uInput;
+layout(binding = 1, rgba8) writeonly uniform image2D uOutput;
+
+layout(push_constant) uniform PushConstants {
+    int srcWidth;
+    int srcHeight;
+    int dstWidth;
+    int dstHeight;
+    float denoiseStrength;   // 0.0 = off, up to 1.0
+    float linePushStrength;  // 0.0 = off, ~0.25 recommended for anime cel lines
+    float anisoStrength;     // 0.0..1.0 edge directional stretching
+    float reserved;
+} pc;
+
+float luma709(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec4 fetchClamped(ivec2 p) {
+    ivec2 c = clamp(p, ivec2(0), ivec2(pc.srcWidth - 1, pc.srcHeight - 1));
+    return imageLoad(uInput, c);
+}
+
+vec3 bilateralDenoise3x3(ivec2 center, vec3 cc, float strength) {
+    if (strength <= 0.001) {
+        return cc;
+    }
+    float sigma = mix(0.04, 0.16, clamp(strength, 0.0, 1.0));
+    float invTwoSigmaSq = 1.0 / (2.0 * sigma * sigma);
+    vec3 sum = vec3(0.0);
+    float wSum = 0.0;
+
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            vec3 sampleRgb = fetchClamped(center + ivec2(dx, dy)).rgb;
+            vec3 diff = sampleRgb - cc;
+            float spatialW = (dx == 0 && dy == 0) ? 1.0 : ((dx == 0 || dy == 0) ? 0.78 : 0.50);
+            float w = spatialW * exp(-dot(diff, diff) * invTwoSigmaSq);
+            sum += sampleRgb * w;
+            wSum += w;
+        }
+    }
+    vec3 filtered = sum / max(wSum, 1e-5);
+    return mix(cc, filtered, clamp(strength * 0.85, 0.0, 0.92));
+}
+
+void main() {
+    ivec2 dstPos = ivec2(gl_GlobalInvocationID.xy);
+    if (dstPos.x >= pc.dstWidth || dstPos.y >= pc.dstHeight) {
+        return;
+    }
+
+    vec2 scale = vec2(float(pc.srcWidth) / float(pc.dstWidth),
+                      float(pc.srcHeight) / float(pc.dstHeight));
+    vec2 srcF = (vec2(dstPos) + 0.5) * scale - 0.5;
+    ivec2 ip = ivec2(floor(srcF));
+    vec2 fp = srcF - vec2(ip);
+
+    // Central 2x2 samples for edge orientation & anti-ringing clamp
+    vec4 s00 = fetchClamped(ip + ivec2(0, 0));
+    vec4 s10 = fetchClamped(ip + ivec2(1, 0));
+    vec4 s01 = fetchClamped(ip + ivec2(0, 1));
+    vec4 s11 = fetchClamped(ip + ivec2(1, 1));
+
+    if (pc.denoiseStrength > 0.001) {
+        s00.rgb = bilateralDenoise3x3(ip + ivec2(0, 0), s00.rgb, pc.denoiseStrength);
+        s10.rgb = bilateralDenoise3x3(ip + ivec2(1, 0), s10.rgb, pc.denoiseStrength);
+        s01.rgb = bilateralDenoise3x3(ip + ivec2(0, 1), s01.rgb, pc.denoiseStrength);
+        s11.rgb = bilateralDenoise3x3(ip + ivec2(1, 1), s11.rgb, pc.denoiseStrength);
+    }
+
+    float l00 = luma709(s00.rgb);
+    float l10 = luma709(s10.rgb);
+    float l01 = luma709(s01.rgb);
+    float l11 = luma709(s11.rgb);
+
+    vec2 grad = vec2((l10 - l00) + (l11 - l01), (l01 - l00) + (l11 - l10));
+    float gradLen = length(grad);
+
+    vec2 tangent = vec2(1.0, 0.0);
+    float aniso = 0.0;
+    if (gradLen > 1e-4) {
+        tangent = vec2(-grad.y, grad.x) / gradLen;
+        aniso = clamp(gradLen / 0.55, 0.0, 1.0) * clamp(pc.anisoStrength, 0.0, 1.0);
+    }
+
+    float stretch = 1.0 + aniso * 0.85;
+    float squeeze = 1.0 - aniso * 0.35;
+    float invAlongSq = 1.0 / (stretch * stretch);
+    float invAcrossSq = 1.0 / (squeeze * squeeze);
+    float lob = 0.5 - 0.25 * aniso;
+
+    vec3 accColor = vec3(0.0);
+    float accWeight = 0.0;
+
+    // 12-tap EASU elliptical cross kernel
+    for (int oy = -1; oy <= 2; ++oy) {
+        for (int ox = -1; ox <= 2; ++ox) {
+            if ((ox == -1 || ox == 2) && (oy == -1 || oy == 2)) {
+                continue;
+            }
+            vec2 p = vec2(float(ox), float(oy)) - fp;
+            float along = dot(p, tangent);
+            float across = p.x * (-tangent.y) + p.y * tangent.x;
+
+            float d2 = (along * along) * invAlongSq + (across * across) * invAcrossSq;
+            d2 = min(d2, 2.0 / max(0.15, lob));
+
+            float wA = (2.0 / 5.0) * d2 - 1.0;
+            float wB = lob * d2 - 1.0;
+            wA *= wA;
+            wB *= wB;
+            wA = (25.0 / 16.0) * wA - (9.0 / 16.0);
+            float w = wA * wB;
+
+            vec3 sampleRgb = fetchClamped(ip + ivec2(ox, oy)).rgb;
+            accColor += sampleRgb * w;
+            accWeight += w;
+        }
+    }
+
+    vec3 minC = min(min(s00.rgb, s10.rgb), min(s01.rgb, s11.rgb));
+    vec3 maxC = max(max(s00.rgb, s10.rgb), max(s01.rgb, s11.rgb));
+
+    vec3 bilinearRgb = mix(mix(s00.rgb, s10.rgb, fp.x), mix(s01.rgb, s11.rgb, fp.x), fp.y);
+    vec3 outRgb = (abs(accWeight) > 1e-5) ? (accColor / accWeight) : bilinearRgb;
+    outRgb = clamp(outRgb, minC, maxC);
+
+    // Subtle Anime4K dark-line push to crisp cel-shaded linework
+    if (pc.linePushStrength > 0.001) {
+        float lOut = luma709(outRgb);
+        float lMin = min(min(l00, l10), min(l01, l11));
+        float lMax = max(max(l00, l10), max(l01, l11));
+        float contrast = lMax - lMin;
+        if (contrast > 0.08 && lOut < 0.5 * (lMin + lMax)) {
+            outRgb = clamp(outRgb - pc.linePushStrength * contrast * (lOut - lMin), 0.0, 1.0);
+        }
+    }
+
+    float outA = mix(mix(s00.a, s10.a, fp.x), mix(s01.a, s11.a, fp.x), fp.y);
+    imageStore(uOutput, dstPos, vec4(outRgb, outA));
+}

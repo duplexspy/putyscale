@@ -1,0 +1,19 @@
+# Gradle / Android build outputs
+.gradle/
+build/
+app/build/
+app/.cxx/
+local.properties
+*.iml
+.idea/
+.DS_Store
+
+# Signing keys
+*.jks
+*.keystore
+
+# Prebuilt third-party native SDKs (fetched via scripts/fetch_ncnn_android.sh)
+app/src/main/cpp/third_party/
+
+# Release APK artifacts (uploaded via GitHub Releases)
+*.apk

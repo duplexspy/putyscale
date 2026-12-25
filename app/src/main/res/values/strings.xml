@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PutyScale</string>
+    <string name="app_brand_prefix">Puty</string>
+    <string name="app_brand_suffix">Scale</string>
+    <string name="notification_channel_processing">Video Processing</string>
+    <string name="notification_channel_processing_desc">Shows live progress for upscaling and Twixtor interpolation jobs</string>
+    <string name="notification_channel_downloads">Model Downloads</string>
+    <string name="notification_channel_downloads_desc">Shows download status for on-device AI models</string>
+</resources>

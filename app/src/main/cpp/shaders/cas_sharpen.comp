@@ -1,0 +1,66 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : enable
+
+// PutyScale — AMD FidelityFX CAS / RCAS Contrast-Adaptive Sharpening Compute Shader
+// Compile with: glslc -O cas_sharpen.comp -o cas_sharpen.comp.spv
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(binding = 0, rgba8) readonly uniform image2D uInput;
+layout(binding = 1, rgba8) writeonly uniform image2D uOutput;
+
+layout(push_constant) uniform PushConstants {
+    int width;
+    int height;
+    float sharpness;         // 0.0 (soft) .. 1.0 (maximum RCAS sharpening)
+    float linePushStrength;  // 0.0 = disabled, ~0.22 for anime outline tightening
+} pc;
+
+float luma709(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec4 fetchClamped(ivec2 p) {
+    ivec2 c = clamp(p, ivec2(0), ivec2(pc.width - 1, pc.height - 1));
+    return imageLoad(uInput, c);
+}
+
+void main() {
+    ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+    if (pos.x >= pc.width || pos.y >= pc.height) {
+        return;
+    }
+
+    vec4 center = fetchClamped(pos);
+    vec3 n = fetchClamped(pos + ivec2(0, -1)).rgb;
+    vec3 s = fetchClamped(pos + ivec2(0, 1)).rgb;
+    vec3 w = fetchClamped(pos + ivec2(-1, 0)).rgb;
+    vec3 r = fetchClamped(pos + ivec2(1, 0)).rgb;
+    vec3 e = center.rgb;
+
+    vec3 mnRGB = min(min(min(n, s), min(w, r)), e);
+    vec3 mxRGB = max(max(max(n, s), max(w, r)), e);
+
+    // FidelityFX RCAS noise-limiting lobe calculation
+    vec3 eps = vec3(1e-5);
+    vec3 hitMin = min(mnRGB, e) / max(4.0 * mxRGB, eps);
+    vec3 hitMax = (1.0 - max(mxRGB, e)) / max(4.0 * mnRGB - 4.0, -eps);
+    vec3 lobeRGB = max(-hitMin, hitMax);
+
+    float peak = -1.0 / max(4.0, 8.0 - 3.0 * clamp(pc.sharpness, 0.0, 1.0));
+    float lobe = clamp(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), peak, 0.0);
+
+    vec3 outRgb = clamp((e + lobe * (n + s + w + r)) / (1.0 + 4.0 * lobe), 0.0, 1.0);
+
+    if (pc.linePushStrength > 0.001) {
+        float lC = luma709(outRgb);
+        float lMin = min(min(min(luma709(n), luma709(s)), min(luma709(w), luma709(r))), lC);
+        float lMax = max(max(max(luma709(n), luma709(s)), max(luma709(w), luma709(r))), lC);
+        float contrast = lMax - lMin;
+        if (contrast > 0.08 && lC < 0.5 * (lMin + lMax)) {
+            outRgb = clamp(outRgb - pc.linePushStrength * contrast * (lC - lMin), 0.0, 1.0);
+        }
+    }
+
+    imageStore(uOutput, pos, vec4(outRgb, center.a));
+}
