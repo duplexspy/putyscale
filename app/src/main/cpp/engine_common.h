@@ -7,6 +7,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(__ANDROID__)
@@ -76,6 +77,30 @@ inline float clampFloat(float v, float lo, float hi) {
 inline float computeLuma(float r, float g, float b) {
     // Rec.709 luminance coefficients
     return 0.2126f * r + 0.7152f * g + 0.0722f * b;
+}
+
+template <typename Fn>
+inline void parallelForRows(int rows, Fn&& fn) {
+    if (rows <= 0) return;
+    const int hwThreads = static_cast<int>(std::thread::hardware_concurrency());
+    const int numThreads = clampInt(hwThreads > 0 ? hwThreads : 4, 1, 6);
+    if (rows < 64 || numThreads <= 1) {
+        fn(0, rows);
+        return;
+    }
+    const int chunk = (rows + numThreads - 1) / numThreads;
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<size_t>(numThreads - 1));
+    for (int t = 1; t < numThreads; ++t) {
+        const int y0 = t * chunk;
+        if (y0 >= rows) break;
+        const int y1 = std::min(rows, y0 + chunk);
+        workers.emplace_back([&, y0, y1]() { fn(y0, y1); });
+    }
+    fn(0, std::min(rows, chunk));
+    for (auto& w : workers) {
+        if (w.joinable()) w.join();
+    }
 }
 
 inline bool computeRgbaBufferBytes(int width, int height, size_t& outBytes) {

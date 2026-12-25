@@ -17,7 +17,7 @@ data class OutputEstimate(
 
 data class StudioUiState(
     val selectedMedia: MediaClipInfo? = null,
-    val processingMode: ProcessingMode = ProcessingMode.BOTH,
+    val processingMode: ProcessingMode = ProcessingMode.UPSCALE,
     val upscaleConfig: UpscaleConfig = UpscaleConfig(),
     val twixtorConfig: TwixtorConfig = TwixtorConfig(),
     val activePresetId: String? = null,

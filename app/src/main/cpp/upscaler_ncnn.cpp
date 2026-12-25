@@ -136,7 +136,8 @@ void easuUpscaleRgba(
     const float scaleX = static_cast<float>(srcW) / static_cast<float>(dstW);
     const float scaleY = static_cast<float>(srcH) / static_cast<float>(dstH);
 
-    for (int dy = 0; dy < dstH; ++dy) {
+    parallelForRows(dstH, [&](int yStart, int yEnd) {
+    for (int dy = yStart; dy < yEnd; ++dy) {
         const float srcYf = (static_cast<float>(dy) + 0.5f) * scaleY - 0.5f;
         const int iy = static_cast<int>(std::floor(srcYf));
         const float fy = srcYf - static_cast<float>(iy);
@@ -261,6 +262,7 @@ void easuUpscaleRgba(
             dstPx[3] = clampToByte(outA);
         }
     }
+    });
 }
 
 // AMD FSR 1.0 RCAS (Contrast-Adaptive Sharpening) + subtle Anime4K dark-line push.
@@ -482,11 +484,14 @@ bool UpscalerEngine::loadModel(
     }
 
     const bool hasVkGpu = useVulkan_ && (ncnn::get_gpu_count() > 0);
+    net_.opt.num_threads = 4;
     net_.opt.use_vulkan_compute = hasVkGpu;
     net_.opt.use_fp16_packed = useFp16_;
     net_.opt.use_fp16_storage = useFp16_;
     net_.opt.use_fp16_arithmetic = useFp16_ && hasVkGpu;
     net_.opt.use_packing_layout = true;
+    net_.opt.use_winograd_convolution = true;
+    net_.opt.use_sgemm_convolution = true;
     net_.opt.use_int8_inference = false;
     net_.opt.lightmode = true;
 

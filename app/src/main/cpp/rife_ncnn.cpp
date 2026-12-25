@@ -261,11 +261,14 @@ bool RifeEngine::loadModel(
     }
 
     const bool hasVkGpu = useVulkan_ && (ncnn::get_gpu_count() > 0);
+    net_.opt.num_threads = 4;
     net_.opt.use_vulkan_compute = hasVkGpu;
     net_.opt.use_fp16_packed = useFp16_;
     net_.opt.use_fp16_storage = useFp16_;
     net_.opt.use_fp16_arithmetic = useFp16_ && hasVkGpu;
     net_.opt.use_packing_layout = true;
+    net_.opt.use_winograd_convolution = true;
+    net_.opt.use_sgemm_convolution = true;
     net_.opt.lightmode = true;
 
     net_.register_custom_layer("rife.Warp", createRifeWarpLayer);
